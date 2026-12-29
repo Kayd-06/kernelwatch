@@ -8,7 +8,7 @@ ARG NIGHTLY=nightly-2026-12-29
 ARG BPF_LINKER=0.13.0
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends curl ca-certificates zstd musl-tools gcc-aarch64-linux-gnu gcc-x86-64-linux-gnu \
+ && apt-get install -y --no-install-recommends curl ca-certificates zstd musl-tools gcc-aarch64-linux-gnu gcc-x86-64-linux-gnu libc6-dev-arm64-cross libc6-dev-amd64-cross \
  && rm -rf /var/lib/apt/lists/*
 
 RUN set -eux; \
