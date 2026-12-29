@@ -8,7 +8,7 @@ ARG NIGHTLY=nightly-2026-12-29
 ARG BPF_LINKER=0.13.0
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends curl ca-certificates zstd musl-tools gcc-aarch64-linux-gnu gcc-x86-64-linux-gnu \
+ && apt-get install -y --no-install-recommends curl ca-certificates zstd musl-tools gcc-aarch64-linux-gnu gcc-x86-64-linux-gnu libc6-dev-arm64-cross libc6-dev-amd64-cross \
  && rm -rf /var/lib/apt/lists/*
 
 RUN set -eux; \
@@ -19,7 +19,8 @@ RUN set -eux; \
 
 WORKDIR /src
 COPY . .
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+# Separate caches per architecture: parallel multi-arch builds race on a shared registry.
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=kernelwatch-registry-${TARGETARCH} \
     --mount=type=cache,target=/src/target,id=kernelwatch-${TARGETARCH} \
     set -eux; \
     case "$TARGETARCH" in amd64) arch=x86_64 ;; arm64) arch=aarch64 ;; *) exit 1 ;; esac; \

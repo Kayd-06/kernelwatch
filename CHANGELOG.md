@@ -4,6 +4,8 @@ All notable changes to kernelwatch are recorded here. The format follows [Keep a
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-30
+
 ### Added
 
 - eBPF probes for process execution, outbound TCP connections and file opens, with an in-kernel path prefix filter (#1).
@@ -18,13 +20,17 @@ All notable changes to kernelwatch are recorded here. The format follows [Keep a
 - Embedded web dashboard with a 3D topology, alert timeline, event stream and rule table (#4).
 - Read-only HTTP API and server-sent event stream (#4).
 - `kernelwatch tui` terminal dashboard (#4).
-- Overhead benchmarks for the agent, the probes and the rule engine, documented in `docs/benchmarks.md` (#5).
+- Overhead benchmarks for the agent, the probes and the rule engine, documented in `docs/src/benchmarks.md` (#5).
 - One-command kind demo in `examples/kind-demo` (#5).
 - Command-line arguments on exec events, with `args` and `cmdline` rule fields and `contains`, `regex`, `args_contains`, `args_glob` and `args_regex` operators (#6).
 - Probes for credential changes, `ptrace` attach, kernel module loads, `memfd_create` and execution of unlinked files (#6).
 - Eight built-in rules, including `reverse-shell`, `fileless-exec` and `container-setuid-root`, for 20 in total (#6).
 - Three more steps in the kind demo (#6).
+- Documentation site, contributing guide, security policy and issue templates (#7).
 
 ### Changed
 
 - `shell-outbound-connection` is now medium severity. `reverse-shell` covers known command-line patterns (#6).
+
+[Unreleased]: https://github.com/Kayd-06/kernelwatch/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/Kayd-06/kernelwatch/releases/tag/v0.1.0

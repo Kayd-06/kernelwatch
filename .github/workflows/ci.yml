@@ -62,7 +62,7 @@ jobs:
         with:
           tool: bpf-linker@0.13.0
       - name: Show kernel version
-        run: uname -r
+        run: uname -r && cat /sys/kernel/security/lsm
       - name: Build eBPF object
         run: cargo xtask build-ebpf
       - name: Run privileged kernel tests
@@ -82,7 +82,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: azure/setup-helm@v4
       - run: hack/check-chart.sh
-      - run: shellcheck examples/kind-demo/run.sh bench/rules.sh
+      - run: shellcheck examples/kind-demo/run.sh bench/rules.sh hack/build-docs.sh hack/install-docs-tools.sh
 
   e2e:
     name: image build & kind e2e
@@ -125,7 +125,7 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: bpf-linker@0.13.0
-      - run: uname -m && uname -r
+      - run: uname -m && uname -r && cat /sys/kernel/security/lsm
       - run: timeout 600 cargo xtask test-ebpf
       - uses: docker/setup-buildx-action@v4
       - uses: docker/build-push-action@v7

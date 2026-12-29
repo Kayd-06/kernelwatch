@@ -25,13 +25,13 @@ bench/summarize.py bench/results
 
 `bench/run.py` needs root, Python 3 and a C compiler. A full pass with five runs takes about 15 minutes. `cargo bench` replaces `target/release/kernelwatch` with a build that lacks the eBPF object, so run `cargo xtask build --release` again afterwards. `--smoke` runs a short version that only checks that events arrive; CI runs it without judging the numbers.
 
-Raw results are in [`bench/results/`](../bench/results/). The CSVs hold one summary row per run and case, not individual samples. Every cell below is the median across runs, followed by the minimum and maximum. No runs were discarded.
+Raw results are in [`bench/results/`](https://github.com/Kayd-06/kernelwatch/tree/main/bench/results/). The CSVs hold one summary row per run and case, not individual samples. Every cell below is the median across runs, followed by the minimum and maximum. No runs were discarded.
 
 ## Agent overhead
 
 The agent and syscall tables in the next two sections were measured before argument capture and the `cred`, `ptrace`, `module` and `memfd` probes were added. [Cost of the newer probes](#cost-of-the-newer-probes) compares the two versions.
 
-[`bench/kwload.c`](../bench/kwload.c) generates load from 6 threads for 10 seconds per case, and each case starts a fresh release build of the agent. The agent runs with the default rules, `--kube off`, `--output all` to `/dev/null`, metrics on, and the dashboard server on with no clients.
+[`bench/kwload.c`](https://github.com/Kayd-06/kernelwatch/blob/main/bench/kwload.c) generates load from 6 threads for 10 seconds per case, and each case starts a fresh release build of the agent. The agent runs with the default rules, `--kube off`, `--output all` to `/dev/null`, metrics on, and the dashboard server on with no clients.
 
 - `open` opens a file under the one watched prefix, so every open becomes an event.
 - `connect` makes a loopback TCP connection.
@@ -76,7 +76,7 @@ The exec difference is within the noise of this machine, so these runs do not es
 
 ## Rule engine
 
-[`kernelwatch/benches/rules.rs`](../kernelwatch/benches/rules.rs) measures `Engine::evaluate` with criterion. Events do not match any rule except in the `hit` case, which raises an alert on every call. `default` is the 20 built-in rules. `shell-args` is a harmless `bash -c` command that goes through the regex rules; the other exec events carry no arguments. Before those rules were added, the 12-rule default took 203 ns for exec. Synthetic rules are split evenly across the three event types, and the engine only checks rules of the event's type. Three runs.
+[`kernelwatch/benches/rules.rs`](https://github.com/Kayd-06/kernelwatch/blob/main/kernelwatch/benches/rules.rs) measures `Engine::evaluate` with criterion. Events do not match any rule except in the `hit` case, which raises an alert on every call. `default` is the 20 built-in rules. `shell-args` is a harmless `bash -c` command that goes through the regex rules; the other exec events carry no arguments. Before those rules were added, the 12-rule default took 203 ns for exec. Synthetic rules are split evenly across the three event types, and the engine only checks rules of the event's type. Three runs.
 
 | Rule set | Event | Time per event (ns) |
 | --- | --- | ---: |

@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/Kayd-06/kernelwatch/security/advisories/new
+    about: Report vulnerabilities privately.
+  - name: Documentation
+    url: https://kayd-06.github.io/kernelwatch/
+    about: Setup, reference and troubleshooting.
