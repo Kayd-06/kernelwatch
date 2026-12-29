@@ -332,6 +332,35 @@ async fn filter_can_be_replaced_live() {
 
 #[tokio::test]
 #[ignore = "needs root; run with cargo xtask test-ebpf"]
+async fn opens_are_captured_on_every_cpu() {
+    let dir = format!("/tmp/kernelwatch-cpu-{}/", std::process::id());
+    let mut probes = Probes::attach(None, &PathFilter::new([&dir]).unwrap()).unwrap();
+    let cpus = aya::util::online_cpus().unwrap();
+    let paths: Vec<String> = cpus.iter().map(|c| format!("{dir}{c}")).collect();
+    let work: Vec<_> = cpus.into_iter().zip(paths.clone()).collect();
+    std::thread::spawn(move || {
+        for (cpu, path) in work {
+            // SAFETY: a zeroed cpu_set_t is valid and `cpu` is an online CPU.
+            unsafe {
+                let mut set: libc::cpu_set_t = std::mem::zeroed();
+                libc::CPU_SET(cpu as usize, &mut set);
+                let size = std::mem::size_of::<libc::cpu_set_t>();
+                assert_eq!(libc::sched_setaffinity(0, size, &set), 0);
+                assert_eq!(libc::sched_getcpu(), cpu as i32);
+            }
+            openat(&path);
+        }
+    })
+    .join()
+    .unwrap();
+    collect_until(&mut probes, |s| {
+        paths.iter().all(|p| s.iter().any(|e| opened(e) == Some(p)))
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs root; run with cargo xtask test-ebpf"]
 async fn path_on_nonresident_page_is_captured() {
     use std::os::fd::AsRawFd;
     let want = format!("/tmp/kernelwatch-fault-{}", std::process::id());

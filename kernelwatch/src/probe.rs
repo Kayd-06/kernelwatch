@@ -8,7 +8,10 @@ use aya::{
         Array, MapData, PerCpuArray, RingBuf,
         lpm_trie::{Key, LpmTrie},
     },
-    programs::TracePoint,
+    programs::{
+        TracePoint,
+        perf_event::{PerfEventConfig, PerfEventGroup, PerfEventScope},
+    },
 };
 use kernelwatch_common::*;
 use std::{fs, path::Path};
@@ -85,10 +88,10 @@ fn check_format(format: &str, fields: &[(&str, u32)]) -> Result<()> {
     Ok(())
 }
 
-fn read_format(p: &Probe) -> Result<String> {
+fn read_tracefs(p: &Probe, file: &str) -> Result<String> {
     let mut last = None;
     for root in ["/sys/kernel/tracing", "/sys/kernel/debug/tracing"] {
-        match fs::read_to_string(format!("{root}/events/{}/{}/format", p.category, p.name)) {
+        match fs::read_to_string(format!("{root}/events/{}/{}/{file}", p.category, p.name)) {
             Ok(s) => return Ok(s),
             Err(e) => last = Some(e),
         }
@@ -99,6 +102,52 @@ fn read_format(p: &Probe) -> Result<String> {
             p.category, p.name
         )
     })
+}
+
+/// Enables a plain perf counter for each syscall probe on every CPU.
+///
+/// Aya opens one perf event on CPU 0, which normally runs the BPF program on
+/// all CPUs. Some 7.0 and 7.1 kernels (Ubuntu bug 2170225) skip the program
+/// on CPUs that have no perf event of their own, silently losing most opens.
+/// The probes return 0, so these counters never record anything.
+fn cover_all_cpus() -> Result<Vec<PerfEventGroup>> {
+    let mut configs = Vec::new();
+    for p in PROBES
+        .iter()
+        .filter(|p| p.enabled() && p.category == "syscalls")
+    {
+        let event_id = read_tracefs(p, "id")?.trim().parse()?;
+        configs.push(PerfEventConfig::TracePoint { event_id });
+    }
+    let cpus = aya::util::online_cpus().map_err(|(path, e)| anyhow::anyhow!("{path}: {e}"))?;
+
+    // One descriptor per probe and CPU can exceed a 1024 soft limit.
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `lim` is a valid rlimit for both calls.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) == 0 && lim.rlim_cur < lim.rlim_max {
+            lim.rlim_cur = lim.rlim_max;
+            libc::setrlimit(libc::RLIMIT_NOFILE, &lim);
+        }
+    }
+
+    cpus.into_iter()
+        .map(|cpu| {
+            let group = PerfEventGroup::open(
+                configs[0],
+                configs[1..].iter().copied(),
+                PerfEventScope::AllProcessesOneCpu { cpu },
+            )
+            .with_context(|| format!("open perf events on CPU {cpu}"))?;
+            group
+                .enable()
+                .with_context(|| format!("enable perf events on CPU {cpu}"))?;
+            Ok(group)
+        })
+        .collect()
 }
 
 /// Inode number of the initial PID namespace (`PROC_PID_INIT_INO`).
@@ -155,6 +204,7 @@ pub struct Probes {
     ring: AsyncFd<RingBuf<MapData>>,
     dropped: PerCpuArray<MapData, u64>,
     prefixes: PathFilter,
+    _cpu_coverage: Vec<PerfEventGroup>,
     ebpf: Ebpf,
 }
 
@@ -173,7 +223,7 @@ impl Probes {
             "this binary has no embedded eBPF object; build with `cargo xtask build` or pass --ebpf-object"
         );
         for p in PROBES.iter().filter(|p| p.enabled()) {
-            check_format(&read_format(p)?, p.fields)
+            check_format(&read_tracefs(p, "format")?, p.fields)
                 .with_context(|| format!("unsupported layout of {}:{}", p.category, p.name))?;
         }
 
@@ -217,6 +267,8 @@ impl Probes {
                 .context("attach syscalls:sys_exit_open")?;
         }
 
+        let cpu_coverage = cover_all_cpus()?;
+
         if config.0.pidns_inum != 0 {
             // Any openat from this process lets the probes learn our namespace level.
             let _ = fs::File::open("/proc/self/status");
@@ -227,6 +279,7 @@ impl Probes {
             ring: unsafe { AsyncFd::register_with_interest(ring, Interest::READABLE)? },
             dropped,
             prefixes: filter.clone(),
+            _cpu_coverage: cpu_coverage,
             ebpf,
         })
     }
