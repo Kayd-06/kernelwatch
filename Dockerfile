@@ -19,7 +19,8 @@ RUN set -eux; \
 
 WORKDIR /src
 COPY . .
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
+# Separate caches per architecture: parallel multi-arch builds race on a shared registry.
+RUN --mount=type=cache,target=/usr/local/cargo/registry,id=kernelwatch-registry-${TARGETARCH} \
     --mount=type=cache,target=/src/target,id=kernelwatch-${TARGETARCH} \
     set -eux; \
     case "$TARGETARCH" in amd64) arch=x86_64 ;; arm64) arch=aarch64 ;; *) exit 1 ;; esac; \
