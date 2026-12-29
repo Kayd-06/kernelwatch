@@ -1,0 +1,18 @@
+[book]
+title = "kernelwatch"
+authors = ["Kunal Dadlani"]
+language = "en"
+src = "src"
+
+[build]
+build-dir = "book"
+create-missing = false
+
+[preprocessor.mermaid]
+command = "mdbook-mermaid"
+
+[output.html]
+additional-js = ["mermaid.min.js", "mermaid-init.js"]
+git-repository-url = "https://github.com/Kayd-06/kernelwatch"
+edit-url-template = "https://github.com/Kayd-06/kernelwatch/edit/main/docs/{path}"
+site-url = "/kernelwatch/"

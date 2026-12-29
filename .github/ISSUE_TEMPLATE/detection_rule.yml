@@ -1,0 +1,48 @@
+name: New detection rule
+description: Propose a built-in detection rule
+title: "[Rule]: "
+labels: ["detection"]
+body:
+  - type: textarea
+    id: behavior
+    attributes:
+      label: Behavior to detect
+      description: "What attacker activity should this catch?"
+    validations:
+      required: true
+  - type: input
+    id: mitre
+    attributes:
+      label: MITRE ATT&CK techniques
+      description: "For example T1059.004."
+    validations:
+      required: true
+  - type: dropdown
+    id: type
+    attributes:
+      label: Event type
+      options: [exec, open, connect, cred, ptrace, module, memfd, needs a new probe]
+    validations:
+      required: true
+  - type: textarea
+    id: example
+    attributes:
+      label: Example activity
+      description: "A command or sequence that should trigger the rule."
+    validations:
+      required: true
+  - type: textarea
+    id: noise
+    attributes:
+      label: Expected false positives
+      description: "Legitimate activity that looks similar."
+    validations:
+      required: true
+  - type: textarea
+    id: draft
+    attributes:
+      label: Draft rule
+      description: "Optional YAML in the kernelwatch rule format."
+      render: yaml
+    validations:
+      required: false

@@ -4,6 +4,8 @@ kernelwatch is an eBPF runtime security agent for Kubernetes, written in Rust wi
 
 It traces process execution with arguments, outbound TCP connections, opens of sensitive files, credential changes, `ptrace`, kernel module loads and fileless execution, checks them against YAML detection rules, and writes events and alerts as newline-delimited JSON. Alerts can also go to a webhook. A built-in web dashboard and a terminal UI show activity as it happens.
 
+**[Read the documentation](https://kayd-06.github.io/kernelwatch/)**
+
 ## Two-minute demo
 
 ```sh
@@ -450,7 +452,7 @@ It shows alerts, per-type event rates, the busiest workloads and rule hits. `j`/
 
 ### Access and safety
 
-The dashboard has no authentication and exposes process names, paths and destinations. It binds to loopback by default, including inside each pod in the Helm chart, where you reach one node's agent with port-forwarding:
+The dashboard has no authentication and exposes process names, arguments, paths and destinations. It binds to loopback by default, including inside each pod in the Helm chart, where you reach one node's agent with port-forwarding:
 
 ```sh
 kubectl -n kernelwatch port-forward daemonset/kernelwatch 9091
@@ -476,7 +478,7 @@ Measured on an 8 vCPU KVM guest running Linux 6.12, before argument capture was 
 
 In a later side-by-side run, argument capture and the newer probes moved CPU at 2,000 execs/s from 3.2% to 3.5% and memory from about 19 to 22 MiB.
 
-[docs/benchmarks.md](docs/benchmarks.md) has the method, all results and the caveats.
+[docs/src/benchmarks.md](docs/src/benchmarks.md) has the method, all results and the caveats.
 
 ## Limitations
 
@@ -544,6 +546,10 @@ Next:
 - Resolved file paths instead of the raw path passed to `openat`
 - A cluster-wide view that combines agents from every node
 - Faster rule matching for large rule sets
+
+## Contributing
+
+See [CONTRIBUTING.md](CONTRIBUTING.md), the [Code of Conduct](CODE_OF_CONDUCT.md) and [MAINTAINERS.md](MAINTAINERS.md). Report vulnerabilities as described in [SECURITY.md](SECURITY.md).
 
 ## License
 

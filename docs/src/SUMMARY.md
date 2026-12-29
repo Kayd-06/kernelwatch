@@ -1,0 +1,15 @@
+# Summary
+
+- [Introduction](introduction.md)
+- [Quick start](quickstart.md)
+- [Architecture](architecture.md)
+- [Event schema](events.md)
+- [Rule language](rules.md)
+- [Default rules](default-rules.md)
+- [Alert outputs](alerts.md)
+- [Metrics](metrics.md)
+- [Dashboard and TUI](dashboard.md)
+- [Benchmarks](benchmarks.md)
+- [Security model](security.md)
+- [Troubleshooting](troubleshooting.md)
+- [Roadmap](roadmap.md)

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Measures kernelwatch overhead. Run as root; see docs/benchmarks.md."""
+"""Measures kernelwatch overhead. Run as root; see docs/src/benchmarks.md."""
 import argparse, csv, os, re, signal, subprocess, sys, tempfile, time, urllib.request
 
 TICK = os.sysconf("SC_CLK_TCK")
