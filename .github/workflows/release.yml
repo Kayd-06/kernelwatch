@@ -69,7 +69,7 @@ jobs:
           for f in dist/*.tar.gz; do syft scan file:Cargo.lock -o spdx-json="$f.sbom.json"; done
       - uses: actions/upload-artifact@v7
         with:
-          name: bin-${{ matrix.arch }}
+          name: release-bin-${{ matrix.arch }}
           path: dist/*
 
   image:
@@ -156,7 +156,7 @@ jobs:
           fi
       - uses: actions/upload-artifact@v7
         with:
-          name: chart
+          name: release-chart
           path: dist/*.tgz
 
   release:
@@ -167,14 +167,32 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      # Only artifacts produced for the release. Other actions, such as
+      # docker/build-push-action, upload artifacts of their own.
       - uses: actions/download-artifact@v8
         with:
+          pattern: release-*
           path: dist
           merge-multiple: true
       - uses: sigstore/cosign-installer@v3
       - name: Checksums
         working-directory: dist
-        run: sha256sum -- * > ../checksums.txt && mv ../checksums.txt . && cat checksums.txt
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          assets=("kernelwatch-$VERSION.tgz")
+          for arch in amd64 arm64; do
+            assets+=("kernelwatch_${VERSION}_linux_$arch.tar.gz" "kernelwatch_${VERSION}_linux_$arch.tar.gz.sbom.json")
+          done
+          # Refuse to publish anything missing or unexpected.
+          if ! diff <(printf '%s\n' "${assets[@]}" | LC_ALL=C sort) <(find . -mindepth 1 -printf '%P\n' | LC_ALL=C sort); then
+            echo "::error::release assets differ from the expected list"
+            exit 1
+          fi
+          sha256sum -- "${assets[@]}" > ../checksums.txt
+          mv ../checksums.txt .
+          cat checksums.txt
       - name: Sign checksums
         if: env.PUBLISH == 'true'
         working-directory: dist
