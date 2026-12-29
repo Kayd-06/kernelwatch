@@ -1,0 +1,10 @@
+date: 2026-12-29
+kernel: 6.12.115+ x86_64
+os: Debian GNU/Linux 13 (trixie)
+cpu: Intel(R) Xeon(R) Processor (family 6, model 207)
+vcpus: 8
+memory: 16 GiB
+virtualization: KVM guest
+pid namespace: nested (inode 4026532353)
+rustc: 1.101.0
+cc: gcc 14.2.0

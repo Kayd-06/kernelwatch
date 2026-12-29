@@ -69,6 +69,11 @@ jobs:
         run: cargo xtask test-ebpf
       - name: Run privileged kernel tests in a nested PID namespace
         run: cargo xtask test-ebpf --pidns
+      - name: Smoke benchmark
+        run: |
+          cargo xtask build
+          sudo python3 bench/run.py --agent target/debug/kernelwatch --out /tmp/bench --smoke
+          cat /tmp/bench/*.csv
 
   chart:
     name: Helm chart
@@ -77,6 +82,7 @@ jobs:
       - uses: actions/checkout@v7
       - uses: azure/setup-helm@v4
       - run: hack/check-chart.sh
+      - run: shellcheck examples/kind-demo/run.sh bench/rules.sh
 
   e2e:
     name: image build & kind e2e
@@ -100,6 +106,7 @@ jobs:
           docker rm "$cid"
           KERNELWATCH_BIN=/tmp/kernelwatch hack/check-chart.sh
       - run: hack/e2e-kind.sh kernelwatch:dev
+      - run: examples/kind-demo/run.sh --no-wait --image kernelwatch:dev
 
   arm64:
     name: arm64 image & kernel tests
