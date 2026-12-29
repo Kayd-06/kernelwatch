@@ -1,0 +1,10 @@
+# Synthetic recording for `kernelwatch --replay`.
+{"record":"clock","epoch_offset_ns":1798502400000000000}
+{"record":"cgroup","id":1001,"path":"/system.slice/containerd.service"}
+{"record":"cgroup","id":2002,"path":"/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod5d0f3c2a_8b1e_4c7d_9a6f_1e2d3c4b5a69.slice/cri-containerd-9c1e5b7a2d4f6081a3b5c7d9e1f2031425364758697a8b9cadbecfd0e1f20314.scope"}
+{"record":"pod","uid":"5d0f3c2a-8b1e-4c7d-9a6f-1e2d3c4b5a69","name":"checkout-7d9f8c6b5-x2x4q","namespace":"shop","containers":{"9c1e5b7a2d4f6081a3b5c7d9e1f2031425364758697a8b9cadbecfd0e1f20314":"checkout"}}
+{"record":"event","ktime_ns":100000000,"cgroup_id":1001,"pid":812,"tid":812,"ppid":1,"uid":0,"gid":0,"comm":"runc","type":"exec","filename":"/usr/bin/runc"}
+{"record":"event","ktime_ns":250000000,"cgroup_id":2002,"pid":4100,"tid":4100,"ppid":4000,"uid":0,"gid":0,"comm":"sh","type":"exec","filename":"/bin/sh"}
+{"record":"event","ktime_ns":400000000,"cgroup_id":2002,"pid":4101,"tid":4101,"ppid":4100,"uid":0,"gid":0,"comm":"cat","type":"open","filename":"/var/run/secrets/kubernetes.io/serviceaccount/token","dfd":-100,"flags":0}
+{"record":"event","ktime_ns":600000000,"cgroup_id":2002,"pid":4102,"tid":4102,"ppid":4100,"uid":0,"gid":0,"comm":"curl","type":"connect","dst_ip":"203.0.113.10","dst_port":3333}
+{"record":"event","ktime_ns":700000000,"cgroup_id":2002,"pid":4102,"tid":4102,"ppid":4100,"uid":0,"gid":0,"comm":"curl","type":"connect","dst_ip":"2001:db8::10","dst_port":443}

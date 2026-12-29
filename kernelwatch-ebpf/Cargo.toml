@@ -1,0 +1,21 @@
+[package]
+name = "kernelwatch-ebpf"
+description = "eBPF probes for kernelwatch"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+# Tracing helpers such as bpf_probe_read_user_str are GPL-only in the kernel.
+license = "Apache-2.0 OR GPL-2.0-only"
+publish = false
+
+[dependencies]
+kernelwatch-common.workspace = true
+aya-ebpf.workspace = true
+
+[[bin]]
+name = "kernelwatch-ebpf"
+path = "src/main.rs"
+test = false
+bench = false
