@@ -52,7 +52,7 @@ flowchart LR
 | `connect` | `sock:inet_sock_set_state` | TCP transition from `CLOSE` to `SYN_SENT`, IPv4 and IPv6 |
 | `open` | `syscalls:sys_enter_openat`, plus `sys_enter_open` on x86_64 | Only paths matching a watched prefix leave the kernel |
 
-The path filter is an LPM trie in the kernel, so an unmatched open costs one map lookup and never reaches userspace. At startup the agent checks each tracepoint layout against tracefs and reads `task_struct` offsets from kernel BTF to find the parent PID.
+The path filter is an LPM trie in the kernel, so an unmatched open costs one map lookup and never reaches userspace. If the path is not in memory yet when the syscall starts, the probe retries on `sys_exit_openat` (or `sys_exit_open`). At startup the agent checks each tracepoint layout against tracefs and reads `task_struct` offsets from kernel BTF to find the parent PID.
 
 ### Attribution
 

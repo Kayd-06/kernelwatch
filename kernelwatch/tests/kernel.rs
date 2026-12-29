@@ -329,3 +329,32 @@ async fn filter_can_be_replaced_live() {
     let seen = collect_until(&mut probes, |s| s.iter().any(|e| opened(e) == Some(&new))).await;
     assert!(seen.iter().filter_map(opened).all(|p| p == new));
 }
+
+#[tokio::test]
+#[ignore = "needs root; run with cargo xtask test-ebpf"]
+async fn path_on_nonresident_page_is_captured() {
+    use std::os::fd::AsRawFd;
+    let want = format!("/tmp/kernelwatch-fault-{}", std::process::id());
+    let store = format!("{want}.store");
+    let mut page = vec![0u8; 65536];
+    page[..want.len()].copy_from_slice(want.as_bytes());
+    fs::write(&store, &page).unwrap();
+    let file = fs::File::open(&store).unwrap();
+    let mut probes = Probes::attach(None, &PathFilter::new([&want]).unwrap()).unwrap();
+    // SAFETY: a fresh private mapping of a 64 KiB file, unmapped after use.
+    unsafe {
+        let m = libc::mmap(
+            std::ptr::null_mut(),
+            65536,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            file.as_raw_fd(),
+            0,
+        );
+        assert_ne!(m, libc::MAP_FAILED);
+        libc::syscall(libc::SYS_openat, libc::AT_FDCWD, m, libc::O_RDONLY);
+        libc::munmap(m, 65536);
+    }
+    fs::remove_file(store).unwrap();
+    collect_until(&mut probes, |s| s.iter().any(|e| opened(e) == Some(&want))).await;
+}

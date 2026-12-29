@@ -204,6 +204,19 @@ impl Probes {
             tracing::info!(probe = %format!("{}:{}", p.category, p.name), "attached");
         }
 
+        // Retries paths that were not resident in memory at syscall entry.
+        let exit: &mut TracePoint = ebpf
+            .program_mut("on_open_exit")
+            .context("missing program on_open_exit")?
+            .try_into()?;
+        exit.load().context("load on_open_exit")?;
+        exit.attach("syscalls", "sys_exit_openat")
+            .context("attach syscalls:sys_exit_openat")?;
+        if cfg!(target_arch = "x86_64") {
+            exit.attach("syscalls", "sys_exit_open")
+                .context("attach syscalls:sys_exit_open")?;
+        }
+
         if config.0.pidns_inum != 0 {
             // Any openat from this process lets the probes learn our namespace level.
             let _ = fs::File::open("/proc/self/status");

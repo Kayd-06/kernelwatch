@@ -11,7 +11,7 @@ use aya_ebpf::{
         generated::{bpf_probe_read_kernel_str, bpf_probe_read_user_str},
     },
     macros::{map, tracepoint},
-    maps::{Array, LpmTrie, PerCpuArray, RingBuf, lpm_trie::Key},
+    maps::{Array, LpmTrie, LruHashMap, PerCpuArray, RingBuf, lpm_trie::Key},
     programs::TracePointContext,
 };
 use core::ptr::addr_of_mut;
@@ -257,6 +257,32 @@ pub fn on_open(ctx: TracePointContext) -> u32 {
     0
 }
 
+/// Arguments of an open whose path could not be read on entry.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Pending {
+    filename: u64,
+    dfd: i32,
+    flags: u32,
+}
+
+/// Probes cannot take page faults, so a path on a page that is not resident
+/// yet is unreadable at entry. Those calls are retried when the syscall
+/// returns, after the kernel has faulted the page in.
+#[map]
+static PENDING: LruHashMap<u64, Pending> = LruHashMap::with_max_entries(4096, 0);
+
+#[tracepoint]
+pub fn on_open_exit(_ctx: TracePointContext) -> u32 {
+    let id = bpf_get_current_pid_tgid();
+    // SAFETY: the value is copied out before removal.
+    if let Some(p) = unsafe { PENDING.get(&id) }.copied() {
+        let _ = PENDING.remove(&id);
+        emit_open(p);
+    }
+    0
+}
+
 #[inline(always)]
 fn try_open(
     ctx: &TracePointContext,
@@ -264,29 +290,12 @@ fn try_open(
     name_off: usize,
     flags_off: usize,
 ) -> Result<(), i32> {
-    // SAFETY: fixed offsets inside the tracepoint record; `key` is this CPU's slot.
+    // SAFETY: fixed offsets inside the tracepoint record.
     unsafe {
         if foreign() {
             return Ok(());
         }
         let filename = ctx.read_at::<u64>(name_off)?;
-        let Some(key) = SCRATCH.get_ptr_mut(0) else {
-            return Ok(());
-        };
-        addr_of_mut!((*key).prefix_len).write((PREFIX_LEN * 8) as u32);
-        let data = addr_of_mut!((*key).data);
-        if bpf_probe_read_user_str(data.cast(), (PREFIX_LEN + 1) as u32, filename as *const _) <= 1
-        {
-            return Ok(());
-        }
-        // `Scratch` starts with the same layout as `Key<[u8; PREFIX_LEN]>`.
-        if PREFIXES
-            .get(&*key.cast::<Key<[u8; PREFIX_LEN]>>())
-            .is_none()
-        {
-            return Ok(());
-        }
-
         // Offset 0 is the tracepoint header and stands for "no dfd argument".
         #[cfg(kw_legacy_open)]
         let dfd = if dfd_off == 0 {
@@ -297,26 +306,64 @@ fn try_open(
         #[cfg(not(kw_legacy_open))]
         let dfd = ctx.read_at::<i32>(dfd_off)?;
         let flags = ctx.read_at::<u32>(flags_off)?;
+        let call = Pending {
+            filename,
+            dfd,
+            flags,
+        };
+        if !emit_open(call) && filename != 0 {
+            let _ = PENDING.insert(&bpf_get_current_pid_tgid(), &call, 0);
+        }
+    }
+    Ok(())
+}
+
+/// Emits an event if the path matches. Returns false if the path was unreadable.
+#[inline(always)]
+fn emit_open(call: Pending) -> bool {
+    // SAFETY: `key` is this CPU's slot and `ev` is a live reservation.
+    unsafe {
+        let Some(key) = SCRATCH.get_ptr_mut(0) else {
+            return true;
+        };
+        addr_of_mut!((*key).prefix_len).write((PREFIX_LEN * 8) as u32);
+        let data = addr_of_mut!((*key).data);
+        let n = bpf_probe_read_user_str(
+            data.cast(),
+            (PREFIX_LEN + 1) as u32,
+            call.filename as *const _,
+        );
+        if n < 0 {
+            return false;
+        }
+        // `Scratch` starts with the same layout as `Key<[u8; PREFIX_LEN]>`.
+        if n <= 1
+            || PREFIXES
+                .get(&*key.cast::<Key<[u8; PREFIX_LEN]>>())
+                .is_none()
+        {
+            return true;
+        }
         let Some(mut entry) = EVENTS.reserve::<OpenEvent>(0) else {
             count_drop();
-            return Ok(());
+            return true;
         };
         let ev = entry.as_mut_ptr();
         fill_header(addr_of_mut!((*ev).header), KIND_OPEN);
-        addr_of_mut!((*ev).dfd).write(dfd);
-        addr_of_mut!((*ev).flags).write(flags);
+        addr_of_mut!((*ev).dfd).write(call.dfd);
+        addr_of_mut!((*ev).flags).write(call.flags);
         if bpf_probe_read_user_str(
             addr_of_mut!((*ev).filename).cast(),
             PATH_LEN as u32,
-            filename as *const _,
+            call.filename as *const _,
         ) < 0
         {
             entry.discard(0);
-            return Ok(());
+            return false;
         }
         entry.submit(0);
     }
-    Ok(())
+    true
 }
 
 #[cfg(not(test))]
