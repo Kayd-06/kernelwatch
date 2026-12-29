@@ -37,7 +37,17 @@ fi
 
 # Pull on the host and side-load, so nodes need no registry access.
 docker image inspect "$TEST_IMAGE" >/dev/null 2>&1 || docker pull -q "$TEST_IMAGE"
-kind load docker-image "$IMAGE" "$TEST_IMAGE" --name "$CLUSTER"
+for img in "$IMAGE" "$TEST_IMAGE"; do
+  if ! kind load docker-image "$img" --name "$CLUSTER"; then
+    # With Docker's containerd image store, multi-arch images pulled from a
+    # registry lack other platforms' layers and kind's --all-platforms fails.
+    log "retrying import of $img without --all-platforms"
+    docker save "$img" -o "$work/img.tar"
+    for node in $(kind get nodes --name "$CLUSTER"); do
+      docker exec -i "$node" ctr --namespace=k8s.io images import --digests - <"$work/img.tar"
+    done
+  fi
+done
 
 kc create namespace kw-e2e >/dev/null
 kc -n kw-e2e run victim --image="$TEST_IMAGE" --image-pull-policy=Never --command -- sleep 3600 >/dev/null

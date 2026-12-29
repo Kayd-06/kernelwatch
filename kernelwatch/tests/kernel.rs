@@ -57,7 +57,15 @@ async fn collect_until(probes: &mut Probes, done: impl Fn(&[RawEvent]) -> bool) 
         }
     })
     .await;
-    assert!(res.is_ok(), "timed out; saw {} events", seen.len());
+    if res.is_err() {
+        let me = std::process::id();
+        let mine: Vec<_> = seen
+            .iter()
+            .filter(|e| e.pid == me || e.ppid == me || opened(e).is_some())
+            .take(20)
+            .collect();
+        panic!("timed out; saw {} events; relevant: {mine:?}", seen.len());
+    }
     seen
 }
 
@@ -204,6 +212,18 @@ async fn agent_streams_enriched_ndjson() {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    // Watchdog: killing the agent unblocks every read below.
+    let agent_pid = agent.id() as i32;
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let dog = std::thread::spawn(move || {
+        if done_rx.recv_timeout(Duration::from_secs(20))
+            == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        {
+            eprintln!("agent test timed out");
+            // SAFETY: plain signal delivery; the guard is dropped before reaping.
+            unsafe { libc::kill(agent_pid, libc::SIGKILL) };
+        }
+    });
     let mut logs = BufReader::new(agent.stderr.take().unwrap()).lines();
     let mut startup = Vec::new();
     for l in logs.by_ref() {
@@ -220,15 +240,24 @@ async fn agent_streams_enriched_ndjson() {
     );
     openat("/tmp/kernelwatch-cli/file");
     let mut lines = BufReader::new(agent.stdout.take().unwrap()).lines();
+    let mut others = 0;
     let event: serde_json::Value = lines
         .by_ref()
         .map(|l| serde_json::from_str::<serde_json::Value>(&l.unwrap()).unwrap())
+        .inspect(|_| others += 1)
         .find(|v| v["type"] == "open")
-        .expect("open event on stdout");
+        .unwrap_or_else(|| {
+            panic!(
+                "no open event on stdout after {others} others; logs: {startup:?} {:?}",
+                logs.by_ref().map_while(Result::ok).collect::<Vec<_>>()
+            )
+        });
     // SAFETY: plain signal delivery to our own child.
     unsafe { libc::kill(agent.id() as i32, libc::SIGTERM) };
     drop(lines);
     let rest: Vec<String> = logs.map_while(Result::ok).collect();
+    drop(done_tx);
+    dog.join().unwrap();
     let status = agent.wait().unwrap();
     println!("{event}");
     assert_eq!(event["filename"], "/tmp/kernelwatch-cli/file");
