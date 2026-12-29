@@ -4,6 +4,7 @@
 pub mod api;
 pub mod btf;
 pub mod cgroup;
+pub mod enforce;
 pub mod engine;
 pub mod event;
 pub mod filter;

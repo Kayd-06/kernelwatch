@@ -18,8 +18,8 @@ Include the affected version, the kernel version, steps to reproduce and the imp
 
 - **What is watched.** Processes on a Linux node, mainly inside containers. kernelwatch assumes an attacker may control a process in a container and may choose process names, paths and arguments.
 - **What is trusted.** The host kernel, root on the node, the Kubernetes control plane, and anyone who can change the agent's configuration or rules.
-- **What it does.** It observes and reports. Events are processed after the fact, so an alert does not stop the action.
-- **Known gaps.** `open` paths are not resolved, arguments are capped, and several syscalls are not traced. The [limitations](https://kayd-06.github.io/kernelwatch/security.html#limitations) list them. These are documented detection limits, not vulnerabilities.
+- **What it does.** By default it observes and reports. Events are processed after the fact, so an alert does not stop the action. With enforcement enabled, `block` and `kill` rules act inside the kernel, so anyone who can edit rules can deny operations or kill processes.
+- **Known gaps.** `open` paths are not resolved outside enforcement, arguments are capped, and several syscalls are not traced. The [limitations](https://kayd-06.github.io/kernelwatch/security.html#limitations) list them. These are documented detection limits, not vulnerabilities.
 - **Agent exposure.** The agent runs as root with `CAP_BPF`, `CAP_PERFMON` and `CAP_SYS_RESOURCE` and sees the whole node. The dashboard has no authentication and listens on loopback by default. `/metrics` listens on all interfaces by default.
 
 ## In scope

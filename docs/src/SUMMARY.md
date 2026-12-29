@@ -6,6 +6,7 @@
 - [Event schema](events.md)
 - [Rule language](rules.md)
 - [Default rules](default-rules.md)
+- [Enforcement](enforcement.md)
 - [Alert outputs](alerts.md)
 - [Metrics](metrics.md)
 - [Dashboard and TUI](dashboard.md)

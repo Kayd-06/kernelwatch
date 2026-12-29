@@ -111,6 +111,10 @@ nav a:hover, nav a.on { color: var(--fg); border-bottom-color: var(--amber); }
 .al:hover, .al:focus-visible { background: var(--bg3); outline-offset: -1px; }
 .al.fresh { animation: enter .5s var(--ease), flash 2s ease-out; }
 .al-top { display: flex; justify-content: space-between; font-size: 11px; color: var(--fg3); }
+.act { display: inline-block; margin-left: 8px; padding: 0 5px; border: 1px solid currentColor; font-size: 10px; line-height: 15px; text-transform: uppercase; letter-spacing: .08em; vertical-align: 1px; }
+.act-on { background: #ff6b5e; border-color: #ff6b5e; color: #1a0d0b; font-weight: 700; }
+.act-dry { color: #e8b04b; border-style: dashed; }
+.act-rule { color: var(--fg3); }
 .tag { color: var(--s); text-transform: uppercase; letter-spacing: .1em; font-size: 11px; }
 .al-rule { font-weight: 600; font-size: 14px; margin: 2px 0; overflow-wrap: anywhere; }
 .al-what { color: var(--fg2); font-size: 12px; overflow-wrap: anywhere; }

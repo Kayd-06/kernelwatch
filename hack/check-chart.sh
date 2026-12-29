@@ -29,6 +29,17 @@ lacks "$out" "privileged: true"
 lacks "$out" "SYS_ADMIN"
 lacks "$out" "kind: ServiceMonitor"
 has "$out" "--ui-addr=127.0.0.1:9091"
+lacks "$out" "--enforce"
+lacks "$out" "securityfs"
+
+out=$(helm template kernelwatch "$chart" --set enforcement.enabled=true)
+has "$out" "- --enforce"
+lacks "$out" "--enforce-dry-run"
+has "$out" "--lsm-list=/host/sys/kernel/security/lsm"
+has "$out" "- KILL"
+lacks "$out" "SYS_ADMIN"
+out=$(helm template kernelwatch "$chart" --set enforcement.dryRun=true)
+has "$out" "- --enforce-dry-run"
 
 out=$(helm template kernelwatch "$chart" "${all[@]}" --set 'rules.disabledRules={read-shadow}')
 has "$out" "kind: ServiceMonitor"

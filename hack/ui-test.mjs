@@ -50,8 +50,18 @@ try {
   assert.equal(await page.eval("document.querySelectorAll('#event-rows tr').length"), 3);
   await page.eval("document.getElementById('pause').click()");
   assert.equal(await page.eval("document.getElementById('pause').getAttribute('aria-pressed')"), 'true');
+  const enf = await serve(bin, 'examples/replay/sample.ndjson', ['--rules', 'examples/enforce/rules.yaml', '--enforce']);
+  try {
+    await page.goto(enf.url);
+    await page.waitFor("document.querySelectorAll('#alert-list .act-on').length === 2");
+    const tags = await page.eval("[...document.querySelectorAll('#alert-list .act-on')].map((n) => n.textContent).sort().join()");
+    assert.equal(tags, 'blocked,killed');
+    await page.eval("document.querySelector('#alert-list .act-on').closest('li').click()");
+    assert.match(await text('#d-fields'), /action(block|kill)blockedyes/);
+  } catch (e) { enf.stop(); throw e; }
   await sleep(300);
   assert.deepEqual(page.errors, []);
+  enf.stop();
   console.log('ui test passed');
 } finally {
   await page.close(); agent.stop(); rmSync(dir, { recursive: true, force: true });

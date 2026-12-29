@@ -18,6 +18,8 @@ Captured from a pod in a kind cluster, pretty-printed:
     "T1552.007"
   ],
   "suppressed": 0,
+  "action": "alert",
+  "blocked": false,
   "event": {
     "time": "2026-12-29T13:24:11.737331Z",
     "type": "open",
@@ -54,6 +56,8 @@ Alerts share stdout with events and are identified by `"kind": "alert"`. `event`
 | `time` | Time of the triggering event |
 | `rule_id`, `description`, `severity`, `mitre` | Copied from the rule |
 | `suppressed` | Repeats suppressed during the previous window |
+| `action` | `alert`, `block`, `kill`, `would_block` or `would_kill`. See [Enforcement](enforcement.md#alerts) |
+| `blocked` | `true` when the kernel denied the operation |
 | `event` | The full [event](events.md) |
 
 ## Webhook

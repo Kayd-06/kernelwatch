@@ -120,6 +120,9 @@ sudo KUBECONFIG=$HOME/.kube/config ./target/release/kernelwatch \
 | `--record FILE` | Save raw events in the replay format |
 | `--rules FILE` | YAML detection rules instead of the built-in set |
 | `--validate-rules` | Check `--rules` and exit |
+| `--enforce` | Apply `block` and `kill` actions through BPF LSM. Off by default |
+| `--enforce-dry-run` | Report what enforcement would do without acting |
+| `--lsm-list FILE` | File listing active security modules |
 | `--output all\|alerts\|events` | What to print. `events` turns detection off |
 | `--alert-webhook URL` | POST alerts to a webhook |
 | `--webhook-format json\|slack` | Webhook payload format |

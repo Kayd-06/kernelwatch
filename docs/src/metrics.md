@@ -12,6 +12,9 @@ In live mode the agent serves `/metrics` and `/healthz` on `--metrics-addr` (def
 | `kernelwatch_rule_reload_errors_total` | counter | |
 | `kernelwatch_rules_loaded` | gauge | |
 | `kernelwatch_pods_tracked` | gauge | |
+| `kernelwatch_enforcement_state` | gauge | `state` (`off`, `enforce`, `dry_run`, `unavailable`) |
+| `kernelwatch_enforcement_entries` | gauge | |
+| `kernelwatch_enforcement_decisions_total` | counter | `action` (`block`, `kill`, `would_block`, `would_kill`) |
 | `kernelwatch_event_latency_seconds` | histogram | |
 | `kernelwatch_build_info` | gauge | `version`, `arch` |
 
@@ -19,6 +22,7 @@ There are no pod or process labels, so the number of series depends only on the 
 
 - `/healthz` returns 200 once the agent is running and 503 before that.
 - `kernelwatch_event_latency_seconds` measures the time from the kernel event until the agent has processed it. Buckets run from 10 µs to 250 ms.
+- `kernelwatch_enforcement_state` is 1 for the current state. `kernelwatch_enforcement_decisions_total` counts kernel decisions before deduplication and is refreshed every 2 seconds.
 - `kernelwatch_alerts_total` has a series for every active rule, starting at 0.
 
 ## Prometheus Operator

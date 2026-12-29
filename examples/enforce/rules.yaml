@@ -1,0 +1,46 @@
+# Example enforcement policy. Try it without touching the kernel:
+#   kernelwatch --replay examples/replay/sample.ndjson --rules examples/enforce/rules.yaml --enforce
+rules:
+  - id: block-token-read
+    description: Service account token opened in the shop namespace
+    severity: high
+    type: open
+    action: block
+    mitre: [T1528]
+    match:
+      all:
+        - {field: namespace, equals: shop}
+        - field: filename
+          prefix: [/run/secrets/kubernetes.io/, /var/run/secrets/kubernetes.io/]
+
+  - id: kill-miner-connect
+    description: Connection to a mining pool port
+    severity: critical
+    type: connect
+    action: kill
+    mitre: [T1496]
+    match:
+      all:
+        - {field: scope, in: [container, pod]}
+        - {field: dst_ip, cidr: [0.0.0.0/0, "::/0"]}
+        - {field: dst_port, in: [3333, 14444]}
+
+  - id: block-tmp-exec
+    description: Execution from a world-writable directory
+    severity: high
+    type: exec
+    action: block
+    mitre: [T1059]
+    match:
+      all:
+        - {field: scope, in: [container, pod]}
+        - {field: filename, prefix: [/tmp/, /dev/shm/]}
+
+  - id: shell-stays-alert
+    description: Complex matching cannot run in the kernel, so this only alerts
+    severity: medium
+    type: exec
+    action: block
+    match:
+      field: filename
+      glob: "**/sh"

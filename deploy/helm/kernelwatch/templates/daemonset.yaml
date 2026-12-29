@@ -2,6 +2,9 @@
 {{- $detect := ne .Values.agent.output "events" -}}
 {{- $hook := .Values.webhook -}}
 {{- if and $hook.enabled (not $detect) }}{{ fail "webhook.enabled cannot be combined with agent.output=events" }}{{ end -}}
+{{- $enf := .Values.enforcement | default dict -}}
+{{- $enforce := or $enf.enabled $enf.dryRun -}}
+{{- if and $enforce (not $detect) }}{{ fail "enforcement cannot be combined with agent.output=events" }}{{ end -}}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -52,6 +55,10 @@ spec:
             {{- if $detect }}
             - --rules=/etc/kernelwatch/rules.yaml
             {{- end }}
+            {{- if $enforce }}
+            - {{ ternary "--enforce-dry-run" "--enforce" (eq ($enf.dryRun | toString) "true") }}
+            - --lsm-list=/host/sys/kernel/security/lsm
+            {{- end }}
             {{- if $hook.enabled }}
             - --webhook-format={{ $hook.format }}
             {{- end }}
@@ -101,7 +108,11 @@ spec:
             capabilities:
               drop: ["ALL"]
               add:
+                {{- if $enforce }}
+                {{- toYaml (concat .Values.security.capabilities ($enf.capabilities | default list) | uniq) | nindent 16 }}
+                {{- else }}
                 {{- toYaml .Values.security.capabilities | nindent 16 }}
+                {{- end }}
             {{- end }}
             {{- with .Values.security.seccompProfile }}
             seccompProfile:
@@ -113,6 +124,9 @@ spec:
             - {name: btf, mountPath: /sys/kernel/btf, readOnly: true}
             - {name: tracing, mountPath: /sys/kernel/tracing, readOnly: true}
             - {name: cgroup, mountPath: /host/sys/fs/cgroup, readOnly: true}
+            {{- if $enforce }}
+            - {name: securityfs, mountPath: /host/sys/kernel/security, readOnly: true}
+            {{- end }}
             {{- if $detect }}
             # Mounted as a directory so ConfigMap updates reach the agent.
             - {name: rules, mountPath: /etc/kernelwatch, readOnly: true}
@@ -124,6 +138,10 @@ spec:
           hostPath: {path: {{ .Values.security.tracefsPath }}, type: Directory}
         - name: cgroup
           hostPath: {path: /sys/fs/cgroup, type: Directory}
+        {{- if $enforce }}
+        - name: securityfs
+          hostPath: {path: {{ $enf.securityfsPath | default "/sys/kernel/security" }}, type: Directory}
+        {{- end }}
         {{- if $detect }}
         - name: rules
           configMap:

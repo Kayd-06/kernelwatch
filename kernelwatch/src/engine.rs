@@ -1,6 +1,7 @@
 //! Evaluates compiled rules against events and suppresses repeats.
 
 use crate::{
+    enforce::{Mode, Outcome, Policy},
     event::{Event, EventBody},
     rules::{Ctx, EventType, Rule, RuleSet, Severity},
 };
@@ -21,6 +22,12 @@ pub struct Alert {
     pub mitre: Vec<String>,
     /// Repeats of this alert suppressed during the previous window.
     pub suppressed: u64,
+    /// What was done about the operation.
+    #[serde(default)]
+    pub action: Outcome,
+    /// Whether the kernel refused the operation.
+    #[serde(default)]
+    pub blocked: bool,
     pub event: Event,
 }
 
@@ -44,6 +51,10 @@ pub struct Engine {
     procs: HashMap<u32, String>,
     proc_fallback: bool,
     pub suppressed_total: u64,
+    /// Rules the kernel decides. Userspace leaves them alone.
+    policy: Option<Policy>,
+    /// Decide kernel rules here, for replay.
+    simulate: bool,
 }
 
 fn target(b: &EventBody) -> String {
@@ -63,6 +74,8 @@ impl Engine {
             procs: HashMap::new(),
             proc_fallback: false,
             suppressed_total: 0,
+            policy: None,
+            simulate: false,
         };
         e.replace(rules);
         e
@@ -122,62 +135,116 @@ impl Engine {
         }
         self.remember(p.pid, &p.comm);
 
-        let rules = &self.rules[EventType::of(&event.body) as usize];
+        let mut alerts = Vec::new();
+        if self.simulate
+            && let Some(policy) = &self.policy
+        {
+            let rules: Vec<&Rule> = self.rules().collect();
+            if let Some((id, outcome)) = policy.decide(&rules, event) {
+                let id = id.to_owned();
+                alerts.extend(self.enforced(&id, outcome, event, now_ns));
+            }
+        }
+        let t = EventType::of(&event.body) as usize;
         let ctx = Ctx {
             event,
             parent_comm: parent.as_deref(),
         };
-        let mut alerts = Vec::new();
-        for r in rules {
-            if !r.matches(&ctx) {
+        for i in 0..self.rules[t].len() {
+            let r = &self.rules[t][i];
+            if self.policy.as_ref().is_some_and(|p| p.enforces(&r.id)) || !r.matches(&ctx) {
                 continue;
             }
-            let window_ns = u64::try_from(r.dedup_window.as_nanos()).unwrap_or(u64::MAX);
-            let mut suppressed = 0;
-            if window_ns > 0 {
-                let key = Key {
-                    rule: r.id.clone(),
-                    cgroup: event.workload.cgroup_id,
-                    comm: p.comm.clone(),
-                    target: target(&event.body),
-                };
-                if let Some(s) = self.seen.get_mut(&key)
-                    && now_ns.saturating_sub(s.first_ns) < window_ns
-                {
-                    s.suppressed += 1;
-                    self.suppressed_total += 1;
-                    continue;
-                }
-                if self.seen.len() >= MAX_DEDUP_KEYS {
-                    self.seen
-                        .retain(|_, s| now_ns.saturating_sub(s.first_ns) < s.window_ns);
-                    if self.seen.len() >= MAX_DEDUP_KEYS {
-                        self.seen.clear();
-                    }
-                }
-                if let Some(old) = self.seen.insert(
-                    key,
-                    Seen {
-                        first_ns: now_ns,
-                        window_ns,
-                        suppressed: 0,
-                    },
-                ) {
-                    suppressed = old.suppressed;
-                }
-            }
-            alerts.push(Alert {
-                kind: "alert".into(),
-                time: event.time.clone(),
-                rule_id: r.id.clone(),
-                description: r.description.clone(),
-                severity: r.severity,
-                mitre: r.mitre.clone(),
-                suppressed,
-                event: event.clone(),
-            });
+            alerts.extend(self.admit(i, t, event, now_ns, Outcome::Alert));
         }
         alerts
+    }
+
+    /// Hands the rules in `policy` to the kernel. With `simulate`, this
+    /// engine models the kernel's decisions instead.
+    pub fn set_policy(&mut self, policy: Option<Policy>, simulate: bool) {
+        self.policy = policy;
+        self.simulate = simulate;
+    }
+
+    /// Models enforcement for a replayed stream.
+    pub fn simulate(mut self, mode: Mode) -> Self {
+        if mode != Mode::Off {
+            let p = Policy::compile(self.rules(), mode, false);
+            self.set_policy(Some(p), true);
+        }
+        self
+    }
+
+    /// Builds the alert for a decision the kernel took.
+    pub fn enforced(
+        &mut self,
+        id: &str,
+        outcome: Outcome,
+        event: &Event,
+        now_ns: u64,
+    ) -> Option<Alert> {
+        let t = EventType::of(&event.body) as usize;
+        let i = self.rules[t].iter().position(|r| r.id == id)?;
+        self.admit(i, t, event, now_ns, outcome)
+    }
+
+    fn admit(
+        &mut self,
+        i: usize,
+        t: usize,
+        event: &Event,
+        now_ns: u64,
+        outcome: Outcome,
+    ) -> Option<Alert> {
+        let r = &self.rules[t][i];
+        let p = &event.process;
+        let window_ns = u64::try_from(r.dedup_window.as_nanos()).unwrap_or(u64::MAX);
+        let mut suppressed = 0;
+        if window_ns > 0 {
+            let key = Key {
+                rule: r.id.clone(),
+                cgroup: event.workload.cgroup_id,
+                comm: p.comm.clone(),
+                target: target(&event.body),
+            };
+            if let Some(s) = self.seen.get_mut(&key)
+                && now_ns.saturating_sub(s.first_ns) < window_ns
+            {
+                s.suppressed += 1;
+                self.suppressed_total += 1;
+                return None;
+            }
+            if self.seen.len() >= MAX_DEDUP_KEYS {
+                self.seen
+                    .retain(|_, s| now_ns.saturating_sub(s.first_ns) < s.window_ns);
+                if self.seen.len() >= MAX_DEDUP_KEYS {
+                    self.seen.clear();
+                }
+            }
+            if let Some(old) = self.seen.insert(
+                key,
+                Seen {
+                    first_ns: now_ns,
+                    window_ns,
+                    suppressed: 0,
+                },
+            ) {
+                suppressed = old.suppressed;
+            }
+        }
+        Some(Alert {
+            kind: "alert".into(),
+            time: event.time.clone(),
+            rule_id: r.id.clone(),
+            description: r.description.clone(),
+            severity: r.severity,
+            mitre: r.mitre.clone(),
+            suppressed,
+            action: outcome,
+            blocked: outcome.blocked(),
+            event: event.clone(),
+        })
     }
 }
 

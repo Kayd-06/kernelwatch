@@ -258,6 +258,7 @@ unsafe impl Wire for CredEvent {}
 unsafe impl Wire for PtraceEvent {}
 unsafe impl Wire for ModuleEvent {}
 unsafe impl Wire for MemfdEvent {}
+unsafe impl Wire for EnforceEvent {}
 
 fn read<T: Wire>(bytes: &[u8]) -> T {
     assert_eq!(bytes.len(), size_of::<T>());
@@ -298,6 +299,31 @@ pub fn ptrace_depth(bytes: &[u8]) -> u32 {
     }
 }
 
+/// A decision taken by an LSM hook.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Decision {
+    pub hook: u32,
+    pub slot: u32,
+    pub generation: u32,
+    pub outcome: crate::enforce::Outcome,
+}
+
+/// The kernel decision carried by a record, if it is one.
+pub fn decision(bytes: &[u8]) -> Option<Decision> {
+    if bytes.len() != size_of::<EnforceEvent>()
+        || u32::from_ne_bytes(bytes[16..20].try_into().unwrap()) != KIND_ENFORCE
+    {
+        return None;
+    }
+    let e: EnforceEvent = read(bytes);
+    Some(Decision {
+        hook: e.hook,
+        slot: e.slot,
+        generation: e.generation,
+        outcome: crate::enforce::Outcome::from_wire(e.outcome)?,
+    })
+}
+
 impl RawEvent {
     fn from_header(h: &EventHeader, body: EventBody) -> Self {
         Self {
@@ -328,6 +354,28 @@ impl RawEvent {
             });
         }
         Ok(match kind {
+            KIND_ENFORCE => {
+                let e: EnforceEvent = read(bytes);
+                let body = match e.hook {
+                    HOOK_OPEN => EventBody::Open {
+                        filename: cstr(&e.filename),
+                        dfd: -100,
+                        flags: e.flags,
+                    },
+                    HOOK_EXEC => EventBody::exec(&cstr(&e.filename)),
+                    _ => EventBody::Connect {
+                        dst_ip: match e.family {
+                            AF_INET => IpAddr::V4(Ipv4Addr::new(
+                                e.daddr[0], e.daddr[1], e.daddr[2], e.daddr[3],
+                            )),
+                            AF_INET6 => IpAddr::V6(Ipv6Addr::from(e.daddr)),
+                            other => return Err(DecodeError::BadFamily(other)),
+                        },
+                        dst_port: e.dport,
+                    },
+                };
+                Self::from_header(&e.header, body)
+            }
             KIND_EXEC => {
                 let e: ExecEvent = read(bytes);
                 let len = (e.args_len as usize).min(ARGS_LEN);

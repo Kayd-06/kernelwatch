@@ -2,6 +2,7 @@
 
 use crate::{
     api::{AlertItem, EventItem, Hub, Stats},
+    enforce::{Mode, Outcome},
     engine::Engine,
     event::{Event, EventBody, Scope},
     kube::PodIndex,
@@ -145,13 +146,14 @@ impl App {
         }
         let a = &a.alert;
         let hay = format!(
-            "{} {} {} {} {} {}",
+            "{} {} {} {} {} {} {}",
             a.rule_id,
             a.severity.as_str(),
             a.mitre.join(" "),
             a.event.process.comm,
             workload(&a.event),
-            target(&a.event)
+            target(&a.event),
+            a.action.label()
         );
         hay.to_lowercase().contains(&self.filter.to_lowercase())
     }
@@ -307,6 +309,19 @@ impl App {
                             Style::new().fg(sev_color(a.severity)).bold(),
                         ),
                         Span::styled(clean(&a.rule_id), Style::new().bold()),
+                        if a.action == Outcome::Alert {
+                            Span::raw("")
+                        } else {
+                            let c = if a.blocked {
+                                Color::Rgb(255, 107, 94)
+                            } else {
+                                ACCENT
+                            };
+                            Span::styled(
+                                format!(" [{}]", a.action.label().to_uppercase()),
+                                Style::new().fg(c).bold(),
+                            )
+                        },
                         Span::styled(format!("  {time}"), Style::new().fg(DIM)),
                     ]),
                     Line::from(format!(
@@ -466,8 +481,19 @@ impl App {
             lines[5] = field(kind, filename.clone());
             lines.insert(6, field("args", target(&a.event)));
         }
+        lines.insert(
+            3,
+            field(
+                "action",
+                format!(
+                    "{} (blocked: {})",
+                    a.action.label(),
+                    if a.blocked { "yes" } else { "no" }
+                ),
+            ),
+        );
         let w = area.width.saturating_sub(4).min(84);
-        let h = area.height.min(16);
+        let h = area.height.min(17);
         let r = Rect::new(
             area.x + (area.width - w) / 2,
             area.y + (area.height - h) / 2,
@@ -495,13 +521,17 @@ fn pane(title: String) -> Block<'static> {
 }
 
 pub fn load_replay(app: &mut App, path: &Path, rules: RuleSet) -> Result<()> {
+    load_replay_with(app, path, rules, Mode::Off)
+}
+
+pub fn load_replay_with(app: &mut App, path: &Path, rules: RuleSet, mode: Mode) -> Result<()> {
     let pods = PodIndex::default();
     let hub = Hub::new(
         Arc::new(Metrics::new(pods.clone(), None)),
         "file".into(),
         true,
     );
-    let mut engine = Engine::new(rules);
+    let mut engine = Engine::new(rules).simulate(mode);
     hub.set_rules(&engine);
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     replay_into(BufReader::new(file), None, pods, |e, now| {
@@ -742,6 +772,19 @@ mod tests {
         snapshot(&a, 10, 3);
         snapshot(&App::default(), 40, 10);
         assert_eq!(clean("a\x1b[2Jb"), "a?[2Jb");
+    }
+
+    #[test]
+    fn shows_enforcement() {
+        let mut a = app();
+        for x in a.alerts.iter_mut() {
+            x.alert.action = Outcome::Block;
+            x.alert.blocked = true;
+        }
+        assert!(snapshot(&a, 120, 30).contains("[BLOCKED]"));
+        a.detail = true;
+        let s = snapshot(&a, 120, 30);
+        assert!(s.contains("blocked (blocked: yes)"), "{s}");
     }
 
     #[test]

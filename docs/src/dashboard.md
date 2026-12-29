@@ -38,6 +38,10 @@ kernelwatch tui --replay examples/replay/incident.ndjson --snapshot 120x32
 
 It shows alerts, per-type event rates, the busiest workloads and rule hits. `j`/`k` move, `enter` opens details, `/` filters, `p` pauses and `q` quits. `--snapshot` prints one frame as text.
 
+## Enforcement markers
+
+Alerts from [enforcement](enforcement.md) are tagged `blocked`, `killed`, `would block` or `would kill` in both interfaces, and the detail view shows the action and whether the call was blocked. The dashboard's rule list marks rules that ask for `block` or `kill`. `kernelwatch tui --replay FILE --rules FILE --enforce` previews enforcement from a recording.
+
 ## Access and safety
 
 The dashboard has no authentication and exposes process names, arguments, paths and destinations. It binds to loopback by default, including inside each pod in the Helm chart, where you reach one node's agent with port-forwarding:

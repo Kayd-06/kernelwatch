@@ -3,21 +3,22 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use kernelwatch::{
     api::{self, Hub},
     cgroup::CgroupIndex,
-    engine::Engine,
+    enforce::{Mode, Outcome, Policy},
+    engine::{Alert, Engine},
     event::Scope,
-    event::{Event, RawEvent},
+    event::{Event, RawEvent, decision},
     filter::{DEFAULT_PREFIXES, PathFilter},
     kube::{PodIndex, PodInfo, watch_node},
     metrics::{self, Metrics},
     pipeline::{Pipeline, emit},
     probe::{Probes, epoch_offset_ns, monotonic_ns},
     replay::{Record, replay_into},
-    rules::RuleSet,
+    rules::{Action, Rule, RuleSet},
     tui,
     webhook::{self, Webhook},
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::File,
     io::{self, BufReader, BufWriter, Write},
     net::SocketAddr,
@@ -65,6 +66,19 @@ struct Cli {
     /// Check the rule file and exit.
     #[arg(long, requires = "rules")]
     validate_rules: bool,
+
+    /// Apply `block` and `kill` rule actions through BPF LSM. Off by default.
+    /// With --replay, reports what would have been enforced.
+    #[arg(long)]
+    enforce: bool,
+
+    /// Evaluate enforcement in the kernel but only log "would block".
+    #[arg(long, alias = "dry-run")]
+    enforce_dry_run: bool,
+
+    /// File listing the active Linux security modules.
+    #[arg(long, value_name = "FILE", default_value = kernelwatch::enforce::LSM_LIST)]
+    lsm_list: PathBuf,
 
     /// What to write to stdout.
     #[arg(long, value_enum, default_value = "all")]
@@ -142,6 +156,9 @@ struct TuiArgs {
     /// YAML detection rules for --replay.
     #[arg(long, value_name = "FILE", requires = "replay")]
     rules: Option<PathBuf>,
+    /// Show what enforcement would have done for --replay.
+    #[arg(long, requires = "replay")]
+    enforce: bool,
     /// Print a single frame of WIDTHxHEIGHT as text and exit.
     #[arg(long, value_name = "WxH", value_parser = parse_size)]
     snapshot: Option<(u16, u16)>,
@@ -162,7 +179,12 @@ async fn run_tui(args: TuiArgs) -> Result<()> {
     let mut app = tui::App::default();
     let addr = match &args.replay {
         Some(path) => {
-            tui::load_replay(&mut app, path, load_rules(args.rules.as_deref())?.0)?;
+            let mode = if args.enforce {
+                Mode::Enforce
+            } else {
+                Mode::Off
+            };
+            tui::load_replay_with(&mut app, path, load_rules(args.rules.as_deref())?.0, mode)?;
             None
         }
         None => Some(tui::normalize_addr(&args.connect)),
@@ -224,12 +246,30 @@ async fn main() -> Result<()> {
 
     let (rules, source) = load_rules(cli.rules.as_deref())?;
     if cli.validate_rules {
+        for (id, why) in Policy::compile(&rules.rules, Mode::Enforce, false).rejected {
+            eprintln!("warning: rule {id} cannot be enforced and stays alert-only: {why}");
+        }
         println!("{} rules valid", rules.rules.len());
         return Ok(());
     }
     if cli.output == Output::Events && (cli.rules.is_some() || cli.alert_webhook.is_some()) {
         anyhow::bail!(
             "--output events disables detection and cannot be combined with rules or a webhook"
+        );
+    }
+    let mode = cli.mode();
+    if cli.output == Output::Events && mode != Mode::Off {
+        anyhow::bail!("--output events disables detection and cannot be combined with enforcement");
+    }
+    let wanted = rules
+        .rules
+        .iter()
+        .filter(|r| r.action != Action::Alert)
+        .count();
+    if wanted > 0 && mode == Mode::Off {
+        tracing::info!(
+            rules = wanted,
+            "enforcement is off; block and kill rules only alert"
         );
     }
     let filter = build_filter(&cli, &rules)?;
@@ -257,7 +297,10 @@ async fn main() -> Result<()> {
         if cli.replay.is_none() {
             e.with_proc_fallback()
         } else {
-            e
+            if mode != Mode::Off {
+                warn_rejected(&Policy::compile(e.rules(), mode, false));
+            }
+            e.simulate(mode)
         }
     });
     let mut out = BufWriter::new(io::stdout());
@@ -390,7 +433,45 @@ impl<W: Write> Sink<'_, W> {
         if let Some(hub) = &self.hub {
             hub.record(event, &alerts, now_ns);
         }
+        self.send(alerts)
+    }
+
+    /// Emits the alert for a decision the kernel took.
+    fn decided(
+        &mut self,
+        id: &str,
+        outcome: Outcome,
+        event: &Event,
+        now_ns: u64,
+    ) -> io::Result<()> {
+        self.metrics.event(&event.body);
+        if self.output != Output::Alerts {
+            emit(self.out, event)?;
+        }
+        let alerts: Vec<Alert> = self
+            .engine
+            .as_mut()
+            .and_then(|e| e.enforced(id, outcome, event, now_ns))
+            .into_iter()
+            .collect();
+        if let Some(hub) = &self.hub {
+            hub.record(event, &alerts, now_ns);
+        }
+        self.send(alerts)
+    }
+
+    fn send(&mut self, alerts: Vec<Alert>) -> io::Result<()> {
         for alert in alerts {
+            if alert.action != Outcome::Alert {
+                tracing::info!(
+                    rule = alert.rule_id,
+                    pid = alert.event.process.pid,
+                    comm = alert.event.process.comm,
+                    target = alert.event.body.summary(),
+                    "{}",
+                    alert.action.label()
+                );
+            }
             serde_json::to_writer(&mut *self.out, &alert)?;
             self.out.write_all(b"\n")?;
             self.alerts += 1;
@@ -410,9 +491,9 @@ fn reload(
     engine: &mut Engine,
     metrics: &Metrics,
     hub: Option<&Hub>,
-) {
+) -> bool {
     let Some(path) = cli.rules.as_deref() else {
-        return;
+        return false;
     };
     let result = (|| {
         let text = std::fs::read_to_string(path)?;
@@ -431,6 +512,94 @@ fn reload(
     if let Err(e) = result {
         metrics.reload_failed();
         tracing::error!("keeping previous rules: {e:#}");
+        return false;
+    }
+    true
+}
+
+impl Cli {
+    fn mode(&self) -> Mode {
+        if self.enforce_dry_run {
+            Mode::DryRun
+        } else if self.enforce {
+            Mode::Enforce
+        } else {
+            Mode::Off
+        }
+    }
+}
+
+fn warn_rejected(p: &Policy) {
+    for (id, why) in &p.rejected {
+        tracing::warn!(rule = id, "cannot enforce, keeping alert-only: {why}");
+    }
+}
+
+/// The policy currently installed in the kernel.
+#[derive(Default)]
+struct Enforcer {
+    generation: u32,
+    policy: Policy,
+    known: HashSet<u64>,
+}
+
+impl Enforcer {
+    fn scope(
+        &mut self,
+        engine: &Engine,
+        pipeline: &mut Pipeline,
+    ) -> Result<BTreeMap<u64, [u32; 4]>> {
+        let mut out = BTreeMap::new();
+        if !self.policy.has_scoped() {
+            return Ok(out);
+        }
+        let rules: Vec<&Rule> = engine
+            .rules()
+            .filter(|r| r.action != Action::Alert)
+            .collect();
+        self.known.clear();
+        for (id, _) in pipeline.cgroups.refresh()? {
+            self.known.insert(id);
+            let mask = self.policy.cgroup_mask(&rules, &pipeline.workload_of(id));
+            if mask != [0; 4] {
+                out.insert(id, mask);
+            }
+        }
+        Ok(out)
+    }
+
+    fn install(
+        &mut self,
+        cli: &Cli,
+        probes: &mut Probes,
+        engine: &mut Engine,
+        pipeline: &mut Pipeline,
+        metrics: &Metrics,
+    ) -> Result<()> {
+        let policy = Policy::compile(engine.rules(), cli.mode(), cli.containers_only);
+        warn_rejected(&policy);
+        self.policy = policy.clone();
+        let scope = self.scope(engine, pipeline)?;
+        tracing::info!(
+            entries = policy.len(),
+            cgroups = scope.len(),
+            "enforcement policy installed"
+        );
+        metrics.set_enforced(policy.len());
+        self.generation = probes.set_policy(policy.clone(), scope)?;
+        engine.set_policy(Some(policy), false);
+        Ok(())
+    }
+
+    fn sync(&mut self, probes: &mut Probes, engine: &Engine, pipeline: &mut Pipeline) {
+        if self.policy.has_scoped() {
+            let r = self
+                .scope(engine, pipeline)
+                .and_then(|s| probes.set_cgroups(s));
+            if let Err(e) = r {
+                tracing::warn!("cannot update enforcement scope: {e:#}");
+            }
+        }
     }
 }
 
@@ -514,6 +683,27 @@ async fn live(
     };
 
     let mut probes = Probes::attach(cli.ebpf_object.as_deref(), filter)?;
+    let mut enforcer = Enforcer::default();
+    if cli.mode() != Mode::Off
+        && let Some(engine) = sink.engine.as_mut()
+    {
+        match probes.enable_enforcement(Some(&cli.lsm_list)) {
+            Ok(()) => {
+                let state = if cli.mode() == Mode::DryRun {
+                    "dry_run"
+                } else {
+                    "enforce"
+                };
+                sink.metrics.set_enforcement(state);
+                tracing::info!(mode = state, "BPF LSM enforcement enabled");
+                enforcer.install(cli, &mut probes, engine, &mut pipeline, &sink.metrics)?;
+            }
+            Err(e) => {
+                sink.metrics.set_enforcement("unavailable");
+                tracing::warn!("enforcement unavailable, falling back to alert-only: {e:#}");
+            }
+        }
+    }
     sink.metrics.set_ready(true);
     tracing::info!(prefixes = filter.entries().len(), "kernelwatch running");
 
@@ -524,18 +714,27 @@ async fn live(
             _ = sigint.recv() => break,
             _ = sigterm.recv() => break,
             _ = sighup.recv() => {
-                if let Some(engine) = sink.engine.as_mut() {
-                    reload(cli, &mut source, &mut probes, engine, &sink.metrics, sink.hub.as_deref());
+                if let Some(engine) = sink.engine.as_mut()
+                    && reload(cli, &mut source, &mut probes, engine, &sink.metrics, sink.hub.as_deref())
+                    && probes.enforcing()
+                {
+                    enforcer.install(cli, &mut probes, engine, &mut pipeline, &sink.metrics)?;
                 }
                 continue;
             }
             _ = poll.tick() => {
                 sink.metrics.set_dropped(probes.dropped()?);
+                sink.metrics.set_decisions(probes.decisions()?);
                 // Polling by content also follows Kubernetes ConfigMap symlink swaps.
                 if let (Some(path), Some(engine)) = (&cli.rules, sink.engine.as_mut())
                     && std::fs::read_to_string(path).is_ok_and(|t| t != source)
+                    && reload(cli, &mut source, &mut probes, engine, &sink.metrics, sink.hub.as_deref())
+                    && probes.enforcing()
                 {
-                    reload(cli, &mut source, &mut probes, engine, &sink.metrics, sink.hub.as_deref());
+                    enforcer.install(cli, &mut probes, engine, &mut pipeline, &sink.metrics)?;
+                }
+                if let Some(engine) = &sink.engine {
+                    enforcer.sync(&mut probes, engine, &mut pipeline);
                 }
                 continue;
             }
@@ -555,6 +754,23 @@ async fn live(
             );
             let now = raw.ktime_ns;
             let event = pipeline.enrich(raw.clone());
+            if let Some(d) = decision(&record) {
+                if d.generation == enforcer.generation
+                    && let Some(id) = enforcer.policy.rule_for(d.hook, d.slot)
+                {
+                    sink.decided(id, d.outcome, &event, now)?;
+                }
+                continue;
+            }
+            // Pick up a new container without waiting for the next poll.
+            if enforcer.policy.has_scoped()
+                && event.workload.cgroup_path.is_some()
+                && !enforcer.known.contains(&raw.cgroup_id)
+                && let Some(engine) = &sink.engine
+            {
+                enforcer.sync(&mut probes, engine, &mut pipeline);
+                enforcer.known.insert(raw.cgroup_id);
+            }
             if cli.containers_only && event.workload.scope == Scope::Host {
                 continue;
             }

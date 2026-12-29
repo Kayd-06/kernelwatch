@@ -99,6 +99,12 @@ impl CgroupIndex {
         self.paths.is_empty()
     }
 
+    /// Rescans the hierarchy and returns every known cgroup.
+    pub fn refresh(&mut self) -> io::Result<Vec<(u64, String)>> {
+        self.rescan()?;
+        Ok(self.paths.iter().map(|(k, v)| (*k, v.clone())).collect())
+    }
+
     fn rescan(&mut self) -> io::Result<()> {
         let Some(root) = self.root.clone() else {
             return Ok(());
