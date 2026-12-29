@@ -52,7 +52,7 @@ flowchart LR
 | `connect` | `sock:inet_sock_set_state` | TCP transition from `CLOSE` to `SYN_SENT`, IPv4 and IPv6 |
 | `open` | `syscalls:sys_enter_openat`, plus `sys_enter_open` on x86_64 | Only paths matching a watched prefix leave the kernel |
 
-The path filter is an LPM trie in the kernel, so an unmatched open costs one map lookup and never reaches userspace. At startup the agent checks each tracepoint layout against tracefs and reads `task_struct` offsets from kernel BTF to find the parent PID.
+The path filter is an LPM trie in the kernel, so an unmatched open costs one map lookup and never reaches userspace. If the path is not in memory yet when the syscall starts, the probe retries on `sys_exit_openat` (or `sys_exit_open`). At startup the agent checks each tracepoint layout against tracefs and reads `task_struct` offsets from kernel BTF to find the parent PID. It also holds one perf counter per CPU for the open probes, because some 7.0 and 7.1 kernels (Ubuntu bug 2170225) otherwise run those probes on CPU 0 only.
 
 ### Attribution
 
@@ -61,6 +61,61 @@ The path filter is an LPM trie in the kernel, so an unmatched open costs one map
 3. A kube-rs watcher follows pods with `spec.nodeName` equal to this node. Events match on container id first and fall back to the pod uid, which covers a container that starts before its status reaches the API server.
 
 Outside Kubernetes the agent logs a warning and keeps running. Events are then marked `host`, or `container` when a container id is present.
+
+## Install on Kubernetes
+
+The Helm chart runs kernelwatch as a DaemonSet. It needs cgroup v2 nodes with kernel BTF.
+
+```sh
+helm install kernelwatch oci://ghcr.io/kayd-06/charts/kernelwatch \
+  --version 0.1.0 --namespace kernelwatch --create-namespace
+kubectl -n kernelwatch logs -f daemonset/kernelwatch
+```
+
+Releases are published from `v*` tags. Before the first release, or from a checkout, build the image yourself:
+
+```sh
+docker build -t kernelwatch:dev .
+hack/e2e-kind.sh kernelwatch:dev   # creates a kind cluster, installs, checks alerts, cleans up
+```
+
+Common values (see [`values.yaml`](deploy/helm/kernelwatch/values.yaml) for all of them):
+
+```yaml
+agent:
+  output: alerts            # all | alerts | events
+rules:
+  disabledRules: [shell-in-container]
+  customRules:              # added to the defaults; a matching id replaces one
+    - id: watch-app-secrets
+      description: Application secrets opened
+      severity: high
+      type: open
+      match: {field: filename, prefix: /app/secrets/}
+webhook:
+  enabled: true
+  format: slack
+  existingSecret: kernelwatch-webhook   # holds the URL under key "url"
+  hmacKey: hmac                         # optional key in the same Secret
+metrics:
+  serviceMonitor: {enabled: true}
+  prometheusRule: {enabled: true}
+```
+
+Rules are stored in a ConfigMap. After `helm upgrade` changes them, running agents pick up the change without a restart once the kubelet syncs the volume.
+
+### Security and permissions
+
+| Setting | Why |
+| --- | --- |
+| Runs as root | `tracefs` is readable only by root, and capabilities granted to a non-root container user are not effective |
+| `CAP_BPF`, `CAP_PERFMON` | Load tracing programs and attach them to tracepoints |
+| `CAP_SYS_RESOURCE` | Lets kernels before 5.11 charge BPF memory. Can be removed on newer kernels |
+| `hostPID: true` | The agent only reports processes in its own PID namespace, and reads `/proc` for parent names and cgroups |
+| Read-only `/sys/kernel/btf`, `/sys/kernel/tracing`, `/sys/fs/cgroup` | Struct offsets, tracepoint ids and the node's cgroup tree |
+| ClusterRole: `get`, `list`, `watch` on pods | Pod metadata. The watch is filtered by the `NODE_NAME` downward API value |
+
+All other capabilities are dropped, privilege escalation is off and the root filesystem is read-only. `privileged` and `CAP_SYS_ADMIN` are not used. If a runtime's seccomp profile blocks `bpf` or `perf_event_open`, set `security.seccompProfile=Unconfined`; `security.privileged=true` exists only as a last resort. Because of host PID and host paths, the namespace must allow the `privileged` Pod Security Standard level. `CAP_BPF` and `CAP_PERFMON` are still powerful, since they can observe the whole node.
 
 ## Build
 
@@ -76,7 +131,7 @@ cargo xtask build --release
 
 ## Run
 
-Live mode needs root, Linux 5.8 or newer with BTF (`/sys/kernel/btf/vmlinux`), cgroup v2 and tracefs. It has been tested on x86_64.
+Live mode needs root, Linux 5.8 or newer with BTF (`/sys/kernel/btf/vmlinux`), cgroup v2 and tracefs. CI tests it on x86_64 and arm64.
 
 ```sh
 sudo ./target/release/kernelwatch
@@ -103,6 +158,7 @@ sudo KUBECONFIG=$HOME/.kube/config ./target/release/kernelwatch \
 | `--output all\|alerts\|events` | What to print. `events` turns detection off |
 | `--alert-webhook URL` | POST alerts to a webhook |
 | `--webhook-format json\|slack` | Webhook payload format |
+| `--metrics-addr ADDR` | Metrics and health endpoint. Default `:9090`, empty disables |
 | `--replay FILE` | Run a recording through the pipeline without touching the kernel |
 
 Logs go to stderr and respect `RUST_LOG`. The watcher needs `list` and `watch` on pods.
@@ -277,6 +333,25 @@ sudo --preserve-env=KERNELWATCH_WEBHOOK_URL,KERNELWATCH_WEBHOOK_SECRET kernelwat
 
 Each alert is sent as one HTTP POST, either as the alert JSON (`json`) or as a Slack incoming-webhook message (`slack`). With a secret set, `X-Kernelwatch-Signature: sha256=<hex>` carries the HMAC-SHA256 of the body. Network errors, timeouts, 408, 429 and 5xx responses are retried up to four attempts in total with exponential backoff. Delivery runs in the background behind a queue of 1024 alerts; when it is full, new alerts are dropped from the webhook and counted, but still reach stdout. Logs show only the scheme and host of the URL.
 
+## Metrics
+
+In live mode the agent serves `/metrics` and `/healthz` on `--metrics-addr` (default `:9090`).
+
+| Metric | Type | Labels |
+| --- | --- | --- |
+| `kernelwatch_events_total` | counter | `type` |
+| `kernelwatch_events_dropped_total` | counter | |
+| `kernelwatch_alerts_total` | counter | `rule_id`, `severity` |
+| `kernelwatch_webhook_deliveries_total` | counter | `result` (`success`, `failure`) |
+| `kernelwatch_webhook_queue_dropped_total` | counter | |
+| `kernelwatch_rule_reload_errors_total` | counter | |
+| `kernelwatch_rules_loaded` | gauge | |
+| `kernelwatch_pods_tracked` | gauge | |
+| `kernelwatch_event_latency_seconds` | histogram | Time from kernel event to processed |
+| `kernelwatch_build_info` | gauge | `version`, `arch` |
+
+There are no pod or process labels, so the number of series depends only on the rule set. With `--containers-only`, `events_total` counts only container events. The optional PrometheusRule alerts on dropped events, webhook failures, a full webhook queue and rejected rule reloads.
+
 ## Limitations
 
 - `open` events record the attempt, with the path exactly as the caller passed it. Relative paths, symlinks and `..` segments are not resolved, and `openat2` is not traced. Treat the prefix filter as a volume control, not a security boundary.
@@ -291,14 +366,37 @@ cargo clippy --all-targets -- -D warnings
 cargo test                 # unit and replay tests, no root needed
 cargo xtask test-ebpf      # loads the real probes with sudo
 cargo xtask test-ebpf --pidns
+hack/check-chart.sh        # helm lint and render checks
 ```
 
 The kernel tests are `#[ignore]` by default. CI runs them on every pull request.
 
+## Verifying releases
+
+Images, the Helm chart and release checksums are signed with keyless Cosign by the release workflow.
+
+```sh
+ID='^https://github.com/Kayd-06/kernelwatch/\.github/workflows/release\.yml@refs/tags/v.*$'
+ISSUER=https://token.actions.githubusercontent.com
+
+cosign verify ghcr.io/kayd-06/kernelwatch:0.1.0 \
+  --certificate-identity-regexp "$ID" --certificate-oidc-issuer "$ISSUER"
+cosign verify ghcr.io/kayd-06/charts/kernelwatch:0.1.0 \
+  --certificate-identity-regexp "$ID" --certificate-oidc-issuer "$ISSUER"
+
+# Release binaries (cosign v2)
+cosign verify-blob checksums.txt --signature checksums.txt.sig --certificate checksums.txt.pem \
+  --certificate-identity-regexp "$ID" --certificate-oidc-issuer "$ISSUER"
+sha256sum -c --ignore-missing checksums.txt
+
+# Build provenance and SBOM
+gh attestation verify oci://ghcr.io/kayd-06/kernelwatch:0.1.0 --repo Kayd-06/kernelwatch
+docker buildx imagetools inspect ghcr.io/kayd-06/kernelwatch:0.1.0 --format '{{ json .SBOM }}'
+```
+
 ## Roadmap
 
 - More probes: command-line arguments, privilege changes and `ptrace`
-- DaemonSet, Helm chart, Prometheus metrics and a signed release pipeline
 - An interactive web dashboard and a terminal UI
 - Overhead benchmarks and a one-command `kind` attack demo
 

@@ -1,0 +1,155 @@
+# Built-in detection rules for kernelwatch.
+# Copy this file and pass it with --rules to customise.
+
+dedup_window: 60s
+
+rules:
+  - id: shell-in-container
+    description: Shell started inside a container
+    severity: medium
+    type: exec
+    mitre: [T1059.004, T1609]
+    match:
+      all:
+        - {field: scope, in: [pod, container]}
+        - {field: comm, in: [sh, bash, dash, ash, zsh, ksh, csh, tcsh, fish]}
+    except:
+      any:
+        - {field: namespace, equals: kube-system}
+        # Shells started by another shell are usually part of the same script.
+        - {field: parent_comm, in: [sh, bash, dash, ash, zsh]}
+
+  - id: read-shadow
+    description: Password hash file opened in a container, or by a generic file tool on the host
+    severity: high
+    type: open
+    mitre: [T1003.008]
+    match:
+      all:
+        - {field: filename, in: [/etc/shadow, /etc/gshadow]}
+        - any:
+            - {field: scope, in: [pod, container]}
+            - {field: comm, in: [cat, less, more, head, tail, cp, base64, grep, curl, wget, scp, tar]}
+
+  - id: service-account-token-read
+    description: Kubernetes service account token opened by a shell or common tool
+    severity: high
+    type: open
+    mitre: [T1528, T1552.007]
+    match:
+      all:
+        - field: filename
+          in:
+            - /var/run/secrets/kubernetes.io/serviceaccount/token
+            - /run/secrets/kubernetes.io/serviceaccount/token
+        - field: comm
+          in: [cat, less, more, head, tail, cp, base64, xxd, od, strings, grep, vi, vim, sh, bash, dash, ash, zsh, curl, wget, python, python3, perl, ruby]
+    except:
+      {field: namespace, equals: kube-system}
+
+  - id: write-below-etc
+    description: File below /etc opened for writing inside a container
+    severity: medium
+    type: open
+    mitre: [T1565.001]
+    match:
+      all:
+        - {field: scope, in: [pod, container]}
+        - {field: filename, prefix: /etc/}
+        - {field: access, equals: write}
+    except:
+      any:
+        - {field: comm, prefix: [runc, containerd, crio, crun]}
+        - {field: filename, in: [/etc/mtab, /etc/resolv.conf]}
+
+  - id: package-manager-in-container
+    description: Package manager run inside a container
+    severity: medium
+    type: exec
+    mitre: [T1072]
+    match:
+      all:
+        - {field: scope, in: [pod, container]}
+        - {field: comm, in: [apt, apt-get, dpkg, apk, yum, dnf, rpm, microdnf, zypper, pacman]}
+
+  - id: crypto-mining-port
+    description: Outbound connection to a port commonly used by crypto-mining pools
+    severity: high
+    type: connect
+    mitre: [T1496]
+    match:
+      all:
+        - {field: scope, in: [pod, container]}
+        - {field: dst_port, in: [3333, 4444, 5555, 7777, 14433, 14444, 45560, 45700]}
+    except:
+      {field: dst_ip, cidr: [127.0.0.0/8, "::1/128"]}
+
+  - id: api-server-access-from-pod
+    description: kubectl, curl or wget in a pod connected to a Kubernetes API server port
+    severity: high
+    type: connect
+    mitre: [T1613]
+    match:
+      all:
+        - {field: scope, equals: pod}
+        - any:
+            - all:
+                - {field: comm, in: [kubectl, oc, crictl]}
+                - {field: dst_port, in: [443, 6443, 8443, 10250]}
+            - all:
+                - {field: comm, in: [curl, wget]}
+                - {field: dst_port, equals: 6443}
+    except:
+      {field: namespace, equals: kube-system}
+
+  - id: shell-outbound-connection
+    description: Shell process opened an outbound TCP connection, a reverse shell indicator
+    severity: critical
+    type: connect
+    mitre: [T1059.004, T1071]
+    match:
+      all:
+        - {field: comm, in: [sh, bash, dash, ash, zsh, ksh]}
+        - {not: {field: dst_ip, cidr: [127.0.0.0/8, "::1/128"]}}
+
+  - id: netcat-in-container
+    description: Netcat or socat started inside a container
+    severity: high
+    type: exec
+    mitre: [T1095]
+    match:
+      all:
+        - {field: scope, in: [pod, container]}
+        - {field: comm, in: [nc, ncat, netcat, nc.openbsd, nc.traditional, socat]}
+
+  - id: namespace-escape-tool
+    description: nsenter, chroot or unshare executed inside a container
+    severity: critical
+    type: exec
+    mitre: [T1611]
+    match:
+      all:
+        - {field: scope, in: [pod, container]}
+        - {field: comm, in: [nsenter, chroot, unshare]}
+
+  - id: cloud-metadata-access
+    description: Container connected to the cloud instance metadata service
+    severity: medium
+    type: connect
+    mitre: [T1552.005]
+    match:
+      all:
+        - {field: scope, in: [pod, container]}
+        - {field: dst_ip, cidr: [169.254.169.254/32, "fd00:ec2::254/128"]}
+    except:
+      {field: namespace, equals: kube-system}
+
+  - id: exec-from-tmp
+    description: Binary executed from a world-writable temporary directory in a container
+    severity: medium
+    type: exec
+    mitre: [T1105]
+    match:
+      all:
+        - {field: scope, in: [pod, container]}
+        - {field: filename, prefix: [/tmp/, /var/tmp/, /dev/shm/]}

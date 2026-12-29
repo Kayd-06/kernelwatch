@@ -57,7 +57,15 @@ async fn collect_until(probes: &mut Probes, done: impl Fn(&[RawEvent]) -> bool) 
         }
     })
     .await;
-    assert!(res.is_ok(), "timed out; saw {} events", seen.len());
+    if res.is_err() {
+        let me = std::process::id();
+        let mine: Vec<_> = seen
+            .iter()
+            .filter(|e| e.pid == me || e.ppid == me || opened(e).is_some())
+            .take(20)
+            .collect();
+        panic!("timed out; saw {} events; relevant: {mine:?}", seen.len());
+    }
     seen
 }
 
@@ -192,11 +200,30 @@ async fn agent_streams_enriched_ndjson() {
     use std::process::Stdio;
 
     let mut agent = Command::new(env!("CARGO_BIN_EXE_kernelwatch"))
-        .args(["--kube", "off", "--watch-path", "/tmp/kernelwatch-cli"])
+        .args([
+            "--kube",
+            "off",
+            "--metrics-addr",
+            "",
+            "--watch-path",
+            "/tmp/kernelwatch-cli",
+        ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    // Watchdog: killing the agent unblocks every read below.
+    let agent_pid = agent.id() as i32;
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let dog = std::thread::spawn(move || {
+        if done_rx.recv_timeout(Duration::from_secs(20))
+            == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        {
+            eprintln!("agent test timed out");
+            // SAFETY: plain signal delivery; the guard is dropped before reaping.
+            unsafe { libc::kill(agent_pid, libc::SIGKILL) };
+        }
+    });
     let mut logs = BufReader::new(agent.stderr.take().unwrap()).lines();
     let mut startup = Vec::new();
     for l in logs.by_ref() {
@@ -213,15 +240,24 @@ async fn agent_streams_enriched_ndjson() {
     );
     openat("/tmp/kernelwatch-cli/file");
     let mut lines = BufReader::new(agent.stdout.take().unwrap()).lines();
+    let mut others = 0;
     let event: serde_json::Value = lines
         .by_ref()
         .map(|l| serde_json::from_str::<serde_json::Value>(&l.unwrap()).unwrap())
+        .inspect(|_| others += 1)
         .find(|v| v["type"] == "open")
-        .expect("open event on stdout");
+        .unwrap_or_else(|| {
+            panic!(
+                "no open event on stdout after {others} others; logs: {startup:?} {:?}",
+                logs.by_ref().map_while(Result::ok).collect::<Vec<_>>()
+            )
+        });
     // SAFETY: plain signal delivery to our own child.
     unsafe { libc::kill(agent.id() as i32, libc::SIGTERM) };
     drop(lines);
     let rest: Vec<String> = logs.map_while(Result::ok).collect();
+    drop(done_tx);
+    dog.join().unwrap();
     let status = agent.wait().unwrap();
     println!("{event}");
     assert_eq!(event["filename"], "/tmp/kernelwatch-cli/file");
@@ -237,7 +273,7 @@ fn real_shadow_read_raises_alert() {
     use std::process::Stdio;
 
     let mut agent = Command::new(env!("CARGO_BIN_EXE_kernelwatch"))
-        .args(["--kube", "off", "--output", "alerts"])
+        .args(["--kube", "off", "--metrics-addr", "", "--output", "alerts"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -292,4 +328,62 @@ async fn filter_can_be_replaced_live() {
     openat(&new);
     let seen = collect_until(&mut probes, |s| s.iter().any(|e| opened(e) == Some(&new))).await;
     assert!(seen.iter().filter_map(opened).all(|p| p == new));
+}
+
+#[tokio::test]
+#[ignore = "needs root; run with cargo xtask test-ebpf"]
+async fn opens_are_captured_on_every_cpu() {
+    let dir = format!("/tmp/kernelwatch-cpu-{}/", std::process::id());
+    let mut probes = Probes::attach(None, &PathFilter::new([&dir]).unwrap()).unwrap();
+    let cpus = aya::util::online_cpus().unwrap();
+    let paths: Vec<String> = cpus.iter().map(|c| format!("{dir}{c}")).collect();
+    let work: Vec<_> = cpus.into_iter().zip(paths.clone()).collect();
+    std::thread::spawn(move || {
+        for (cpu, path) in work {
+            // SAFETY: a zeroed cpu_set_t is valid and `cpu` is an online CPU.
+            unsafe {
+                let mut set: libc::cpu_set_t = std::mem::zeroed();
+                libc::CPU_SET(cpu as usize, &mut set);
+                let size = std::mem::size_of::<libc::cpu_set_t>();
+                assert_eq!(libc::sched_setaffinity(0, size, &set), 0);
+                assert_eq!(libc::sched_getcpu(), cpu as i32);
+            }
+            openat(&path);
+        }
+    })
+    .join()
+    .unwrap();
+    collect_until(&mut probes, |s| {
+        paths.iter().all(|p| s.iter().any(|e| opened(e) == Some(p)))
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs root; run with cargo xtask test-ebpf"]
+async fn path_on_nonresident_page_is_captured() {
+    use std::os::fd::AsRawFd;
+    let want = format!("/tmp/kernelwatch-fault-{}", std::process::id());
+    let store = format!("{want}.store");
+    let mut page = vec![0u8; 65536];
+    page[..want.len()].copy_from_slice(want.as_bytes());
+    fs::write(&store, &page).unwrap();
+    let file = fs::File::open(&store).unwrap();
+    let mut probes = Probes::attach(None, &PathFilter::new([&want]).unwrap()).unwrap();
+    // SAFETY: a fresh private mapping of a 64 KiB file, unmapped after use.
+    unsafe {
+        let m = libc::mmap(
+            std::ptr::null_mut(),
+            65536,
+            libc::PROT_READ,
+            libc::MAP_PRIVATE,
+            file.as_raw_fd(),
+            0,
+        );
+        assert_ne!(m, libc::MAP_FAILED);
+        libc::syscall(libc::SYS_openat, libc::AT_FDCWD, m, libc::O_RDONLY);
+        libc::munmap(m, 65536);
+    }
+    fs::remove_file(store).unwrap();
+    collect_until(&mut probes, |s| s.iter().any(|e| opened(e) == Some(&want))).await;
 }

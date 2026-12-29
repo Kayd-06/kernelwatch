@@ -1,0 +1,10 @@
+rules:
+  customRules:
+    - id: e2e-custom-rule
+      description: Custom rule loaded from the chart
+      severity: low
+      type: exec
+      match:
+        all:
+          - {field: namespace, equals: kw-e2e}
+          - {field: comm, equals: sleep}

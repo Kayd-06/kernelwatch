@@ -1,0 +1,35 @@
+{{- if .Values.metrics.prometheusRule.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "kernelwatch.fullname" . }}
+  labels:
+    {{- include "kernelwatch.labels" . | nindent 4 }}
+    {{- with .Values.metrics.prometheusRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: kernelwatch
+      rules:
+        - alert: KernelwatchEventsDropped
+          expr: sum by (namespace, pod) (increase(kernelwatch_events_dropped_total{namespace="{{ .Release.Namespace }}"}[10m])) > 0
+          labels: {severity: warning}
+          annotations:
+            summary: "kernelwatch is dropping kernel events on {{ "{{ $labels.pod }}" }}"
+        - alert: KernelwatchWebhookFailing
+          expr: sum by (namespace) (increase(kernelwatch_webhook_deliveries_total{namespace="{{ .Release.Namespace }}",result="failure"}[10m])) > 0
+          labels: {severity: warning}
+          annotations:
+            summary: "kernelwatch failed to deliver alerts to the webhook"
+        - alert: KernelwatchWebhookQueueFull
+          expr: sum by (namespace) (increase(kernelwatch_webhook_queue_dropped_total{namespace="{{ .Release.Namespace }}"}[10m])) > 0
+          labels: {severity: warning}
+          annotations:
+            summary: "kernelwatch webhook queue is full and alerts are being dropped"
+        - alert: KernelwatchRuleReloadFailed
+          expr: sum by (namespace) (increase(kernelwatch_rule_reload_errors_total{namespace="{{ .Release.Namespace }}"}[10m])) > 0
+          labels: {severity: warning}
+          annotations:
+            summary: "kernelwatch rejected a rule update and kept the previous rules"
+{{- end }}
