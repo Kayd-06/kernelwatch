@@ -1,0 +1,138 @@
+{{- $name := include "kernelwatch.fullname" . -}}
+{{- $detect := ne .Values.agent.output "events" -}}
+{{- $hook := .Values.webhook -}}
+{{- if and $hook.enabled (not $detect) }}{{ fail "webhook.enabled cannot be combined with agent.output=events" }}{{ end -}}
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "kernelwatch.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "kernelwatch.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "kernelwatch.labels" . | nindent 8 }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ $name }}
+      # Needed to observe processes outside the agent's own container.
+      hostPID: true
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      terminationGracePeriodSeconds: 20
+      containers:
+        - name: kernelwatch
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - --kube=on
+            - --cgroup-root=/host/sys/fs/cgroup
+            - --metrics-addr=:{{ .Values.metrics.port }}
+            - --output={{ .Values.agent.output }}
+            {{- if .Values.agent.containersOnly }}
+            - --containers-only
+            {{- end }}
+            {{- if $detect }}
+            - --rules=/etc/kernelwatch/rules.yaml
+            {{- end }}
+            {{- if $hook.enabled }}
+            - --webhook-format={{ $hook.format }}
+            {{- end }}
+            {{- range .Values.agent.extraArgs }}
+            - {{ . | quote }}
+            {{- end }}
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: RUST_LOG
+              value: {{ .Values.agent.logLevel | quote }}
+            {{- if $hook.enabled }}
+            {{- $secret := required "webhook.existingSecret is required when webhook.enabled" $hook.existingSecret }}
+            - name: KERNELWATCH_WEBHOOK_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secret }}
+                  key: {{ $hook.urlKey }}
+            {{- with $hook.hmacKey }}
+            - name: KERNELWATCH_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $secret }}
+                  key: {{ . }}
+            {{- end }}
+            {{- end }}
+          ports:
+            - name: metrics
+              containerPort: {{ .Values.metrics.port }}
+          readinessProbe:
+            httpGet: {path: /healthz, port: metrics}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /healthz, port: metrics}
+            initialDelaySeconds: 20
+            periodSeconds: 15
+          securityContext:
+            runAsUser: 0
+            runAsGroup: 0
+            readOnlyRootFilesystem: true
+            {{- if .Values.security.privileged }}
+            privileged: true
+            {{- else }}
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+              add:
+                {{- toYaml .Values.security.capabilities | nindent 16 }}
+            {{- end }}
+            {{- with .Values.security.seccompProfile }}
+            seccompProfile:
+              type: {{ . }}
+            {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - {name: btf, mountPath: /sys/kernel/btf, readOnly: true}
+            - {name: tracing, mountPath: /sys/kernel/tracing, readOnly: true}
+            - {name: cgroup, mountPath: /host/sys/fs/cgroup, readOnly: true}
+            {{- if $detect }}
+            # Mounted as a directory so ConfigMap updates reach the agent.
+            - {name: rules, mountPath: /etc/kernelwatch, readOnly: true}
+            {{- end }}
+      volumes:
+        - name: btf
+          hostPath: {path: /sys/kernel/btf, type: Directory}
+        - name: tracing
+          hostPath: {path: {{ .Values.security.tracefsPath }}, type: Directory}
+        - name: cgroup
+          hostPath: {path: /sys/fs/cgroup, type: Directory}
+        {{- if $detect }}
+        - name: rules
+          configMap:
+            name: {{ $name }}-rules
+        {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

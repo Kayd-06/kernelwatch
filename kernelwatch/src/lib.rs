@@ -7,6 +7,7 @@ pub mod engine;
 pub mod event;
 pub mod filter;
 pub mod kube;
+pub mod metrics;
 pub mod pipeline;
 pub mod probe;
 pub mod replay;

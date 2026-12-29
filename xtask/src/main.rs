@@ -63,6 +63,13 @@ fn run(cmd: &mut Command) -> Result<()> {
 }
 
 fn build_ebpf() -> Result<PathBuf> {
+    let arch = env::var("KERNELWATCH_ARCH").unwrap_or_else(|_| env::consts::ARCH.into());
+    let mut flags = String::from("-C debuginfo=2 -C link-arg=--btf -D warnings");
+    match arch.as_str() {
+        "x86_64" => flags.push_str(" --cfg kw_legacy_open"),
+        "aarch64" => {}
+        other => return Err(format!("unsupported KERNELWATCH_ARCH {other:?}")),
+    }
     let toolchain = env::var("KERNELWATCH_NIGHTLY").unwrap_or_else(|_| NIGHTLY.into());
     let target = if cfg!(target_endian = "big") {
         "bpfeb-unknown-none"
@@ -81,7 +88,7 @@ fn build_ebpf() -> Result<PathBuf> {
         .env_remove("RUSTC")
         .env_remove("RUSTUP_TOOLCHAIN")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
-        .env("RUSTFLAGS", "-C debuginfo=2 -C link-arg=--btf -D warnings");
+        .env("RUSTFLAGS", flags);
     run(&mut cmd)?;
 
     let built = out_dir.join(target).join("release/kernelwatch-ebpf");
@@ -95,7 +102,11 @@ fn build(release: bool) -> Result<()> {
     let object = build_ebpf()?;
     let mut cmd = Command::new("cargo");
     cmd.args(["build", "--package", "kernelwatch"])
+        .arg("--locked")
         .env("KERNELWATCH_EBPF_OBJECT", object);
+    if let Ok(target) = env::var("KERNELWATCH_TARGET") {
+        cmd.args(["--target", &target]);
+    }
     if release {
         cmd.arg("--release");
     }

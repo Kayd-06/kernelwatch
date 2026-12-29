@@ -21,6 +21,7 @@ const BPF_F_NO_PREALLOC: u32 = 1;
 const TCP_CLOSE: i32 = 7;
 const TCP_SYN_SENT: i32 = 2;
 const IPPROTO_TCP: u16 = 6;
+#[cfg(kw_legacy_open)]
 const AT_FDCWD: i32 = -100;
 
 #[map]
@@ -244,21 +245,22 @@ fn try_connect(ctx: &TracePointContext) -> Result<(), i32> {
 #[tracepoint]
 pub fn on_openat(ctx: TracePointContext) -> u32 {
     // Layout of `syscalls:sys_enter_openat`.
-    let _ = try_open(&ctx, Some(16), 24, 32);
+    let _ = try_open(&ctx, 16, 24, 32);
     0
 }
 
-/// Legacy `open`, which musl still uses on x86_64.
+/// Legacy `open`, which musl still uses on x86_64. arm64 has no such syscall.
+#[cfg(kw_legacy_open)]
 #[tracepoint]
 pub fn on_open(ctx: TracePointContext) -> u32 {
-    let _ = try_open(&ctx, None, 16, 24);
+    let _ = try_open(&ctx, 0, 16, 24);
     0
 }
 
 #[inline(always)]
 fn try_open(
     ctx: &TracePointContext,
-    dfd_off: Option<usize>,
+    dfd_off: usize,
     name_off: usize,
     flags_off: usize,
 ) -> Result<(), i32> {
@@ -285,10 +287,15 @@ fn try_open(
             return Ok(());
         }
 
-        let dfd = match dfd_off {
-            Some(off) => ctx.read_at::<i32>(off)?,
-            None => AT_FDCWD,
+        // Offset 0 is the tracepoint header and stands for "no dfd argument".
+        #[cfg(kw_legacy_open)]
+        let dfd = if dfd_off == 0 {
+            AT_FDCWD
+        } else {
+            ctx.read_at::<i32>(dfd_off)?
         };
+        #[cfg(not(kw_legacy_open))]
+        let dfd = ctx.read_at::<i32>(dfd_off)?;
         let flags = ctx.read_at::<u32>(flags_off)?;
         let Some(mut entry) = EVENTS.reserve::<OpenEvent>(0) else {
             count_drop();

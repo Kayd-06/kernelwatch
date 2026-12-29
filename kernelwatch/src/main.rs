@@ -7,8 +7,9 @@ use kernelwatch::{
     event::{Event, RawEvent},
     filter::{DEFAULT_PREFIXES, PathFilter},
     kube::{PodIndex, PodInfo, watch_node},
+    metrics::{self, Metrics},
     pipeline::{Pipeline, emit},
-    probe::{Probes, epoch_offset_ns},
+    probe::{Probes, epoch_offset_ns, monotonic_ns},
     replay::{Record, replay_with},
     rules::RuleSet,
     webhook::{self, Webhook},
@@ -17,7 +18,9 @@ use std::{
     collections::{HashMap, HashSet},
     fs::File,
     io::{self, BufReader, BufWriter, Write},
+    net::SocketAddr,
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use tokio::signal::unix::{SignalKind, signal};
@@ -94,6 +97,10 @@ struct Cli {
     #[arg(long, conflicts_with = "replay")]
     containers_only: bool,
 
+    /// Address for /metrics and /healthz in live mode. Empty disables it.
+    #[arg(long, value_name = "ADDR", default_value = ":9090")]
+    metrics_addr: String,
+
     /// Also write raw events to FILE in the replay format.
     #[arg(long, value_name = "FILE", conflicts_with = "replay")]
     record: Option<PathBuf>,
@@ -155,6 +162,7 @@ async fn main() -> Result<()> {
         engine,
         hook,
         alerts: 0,
+        metrics: Arc::default(),
     };
 
     let result = match &cli.replay {
@@ -227,10 +235,12 @@ struct Sink<'a, W: Write> {
     engine: Option<Engine>,
     hook: Option<Webhook>,
     alerts: u64,
+    metrics: Arc<Metrics>,
 }
 
 impl<W: Write> Sink<'_, W> {
     fn handle(&mut self, event: &Event, now_ns: u64) -> io::Result<()> {
+        self.metrics.event(&event.body);
         if self.output != Output::Alerts {
             emit(self.out, event)?;
         }
@@ -241,6 +251,7 @@ impl<W: Write> Sink<'_, W> {
             serde_json::to_writer(&mut *self.out, &alert)?;
             self.out.write_all(b"\n")?;
             self.alerts += 1;
+            self.metrics.alert(&alert);
             if let Some(hook) = &self.hook {
                 hook.send(alert);
             }
@@ -249,7 +260,13 @@ impl<W: Write> Sink<'_, W> {
     }
 }
 
-fn reload(cli: &Cli, source: &mut String, probes: &mut Probes, engine: &mut Engine) {
+fn reload(
+    cli: &Cli,
+    source: &mut String,
+    probes: &mut Probes,
+    engine: &mut Engine,
+    metrics: &Metrics,
+) {
     let Some(path) = cli.rules.as_deref() else {
         return;
     };
@@ -261,9 +278,11 @@ fn reload(cli: &Cli, source: &mut String, probes: &mut Probes, engine: &mut Engi
         probes.set_filter(&build_filter(cli, &rules)?)?;
         tracing::info!(rules = rules.rules.len(), "detection rules reloaded");
         engine.replace(rules);
+        metrics.set_rules(engine);
         anyhow::Ok(())
     })();
     if let Err(e) = result {
+        metrics.reload_failed();
         tracing::error!("keeping previous rules: {e:#}");
     }
 }
@@ -304,6 +323,20 @@ async fn live(
     let cgroups = CgroupIndex::live(&cli.cgroup_root)
         .with_context(|| format!("scan cgroups in {}", cli.cgroup_root.display()))?;
     let pods = PodIndex::default();
+    let hook_stats = sink.hook.as_ref().map(|h| Box::new(h.stats_source()) as _);
+    sink.metrics = Arc::new(Metrics::new(pods.clone(), hook_stats));
+    if let Some(e) = &sink.engine {
+        sink.metrics.set_rules(e);
+    }
+    if !cli.metrics_addr.is_empty() {
+        let addr: SocketAddr =
+            metrics::parse_addr(&cli.metrics_addr).map_err(anyhow::Error::msg)?;
+        let listener = tokio::net::TcpListener::bind(addr)
+            .await
+            .with_context(|| format!("bind metrics address {addr}"))?;
+        tracing::info!(%addr, "serving /metrics and /healthz");
+        tokio::spawn(metrics::serve(listener, sink.metrics.clone()));
+    }
     if cli.kube != KubeMode::Off {
         let node = node_name(cli);
         match watch_node(&node, pods.clone(), Duration::from_secs(10)).await {
@@ -333,6 +366,7 @@ async fn live(
     };
 
     let mut probes = Probes::attach(cli.ebpf_object.as_deref(), filter)?;
+    sink.metrics.set_ready(true);
     tracing::info!(prefixes = filter.entries().len(), "kernelwatch running");
 
     let mut emitted = 0u64;
@@ -343,16 +377,17 @@ async fn live(
             _ = sigterm.recv() => break,
             _ = sighup.recv() => {
                 if let Some(engine) = sink.engine.as_mut() {
-                    reload(cli, &mut source, &mut probes, engine);
+                    reload(cli, &mut source, &mut probes, engine, &sink.metrics);
                 }
                 continue;
             }
-            _ = poll.tick(), if cli.rules.is_some() => {
+            _ = poll.tick() => {
+                sink.metrics.set_dropped(probes.dropped()?);
                 // Polling by content also follows Kubernetes ConfigMap symlink swaps.
                 if let (Some(path), Some(engine)) = (&cli.rules, sink.engine.as_mut())
                     && std::fs::read_to_string(path).is_ok_and(|t| t != source)
                 {
-                    reload(cli, &mut source, &mut probes, engine);
+                    reload(cli, &mut source, &mut probes, engine, &sink.metrics);
                 }
                 continue;
             }
@@ -393,6 +428,8 @@ async fn live(
                 r.write(&Record::Event(raw))?;
             }
             sink.handle(&event, now)?;
+            sink.metrics
+                .observe_latency(monotonic_ns().saturating_sub(now));
             emitted += 1;
         }
         sink.out.flush()?;
@@ -400,6 +437,7 @@ async fn live(
             r.out.flush()?;
         }
     }
+    sink.metrics.set_ready(false);
     let dropped = probes.dropped()?;
     let suppressed = sink.engine.as_ref().map_or(0, |e| e.suppressed_total);
     tracing::info!(

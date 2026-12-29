@@ -1,0 +1,11 @@
+{{- if ne .Values.agent.output "events" }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "kernelwatch.fullname" . }}-rules
+  labels:
+    {{- include "kernelwatch.labels" . | nindent 4 }}
+data:
+  rules.yaml: |
+    {{- include "kernelwatch.rules" . | nindent 4 }}
+{{- end }}

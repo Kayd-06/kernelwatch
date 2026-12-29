@@ -1,0 +1,8 @@
+*
+!Cargo.toml
+!Cargo.lock
+!.cargo
+!kernelwatch
+!kernelwatch-common
+!kernelwatch-ebpf
+!xtask

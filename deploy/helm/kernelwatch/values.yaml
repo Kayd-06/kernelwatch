@@ -1,0 +1,73 @@
+image:
+  repository: ghcr.io/kayd-06/kernelwatch
+  # Defaults to .Chart.AppVersion.
+  tag: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+agent:
+  # all, alerts or events.
+  output: alerts
+  containersOnly: true
+  logLevel: info
+  extraArgs: []
+
+rules:
+  # Ship the built-in rule set.
+  defaultRules: true
+  # Default deduplication window for all rules.
+  dedupWindow: 60s
+  # Built-in rule ids to turn off.
+  disabledRules: []
+  # Extra rules in the same format as files/default-rules.yaml.
+  # A custom rule with the same id as a built-in rule replaces it.
+  customRules: []
+
+webhook:
+  enabled: false
+  # json or slack.
+  format: json
+  # Existing Secret in the release namespace. The URL is kept in a Secret
+  # because incoming-webhook URLs usually embed a token.
+  existingSecret: ""
+  urlKey: url
+  # Key holding the HMAC-SHA256 signing secret. Empty disables signing.
+  hmacKey: ""
+
+metrics:
+  port: 9090
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    labels: {}
+  prometheusRule:
+    enabled: false
+    labels: {}
+
+security:
+  # Escape hatch for kernels or runtimes where the capabilities below fail.
+  privileged: false
+  capabilities: [BPF, PERFMON, SYS_RESOURCE]
+  # Empty keeps the cluster default. Set Unconfined if your runtime's
+  # default seccomp profile blocks bpf or perf_event_open.
+  seccompProfile: ""
+  # Host path of tracefs.
+  tracefsPath: /sys/kernel/tracing
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    memory: 256Mi
+
+# Run on every node, including control plane and tainted nodes.
+tolerations:
+  - operator: Exists
+nodeSelector: {}
+affinity: {}
+priorityClassName: system-node-critical
+podAnnotations: {}

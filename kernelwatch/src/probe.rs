@@ -250,6 +250,16 @@ impl Probes {
     }
 }
 
+pub fn monotonic_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid out pointer.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
+}
+
 /// Unix nanoseconds at the zero point of `CLOCK_MONOTONIC`.
 pub fn epoch_offset_ns() -> u64 {
     let mut ts = libc::timespec {

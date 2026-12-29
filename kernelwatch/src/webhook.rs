@@ -254,6 +254,12 @@ impl Webhook {
         false
     }
 
+    /// A handle that keeps reporting counters, for metrics.
+    pub fn stats_source(&self) -> impl Fn() -> Stats + Send + Sync + 'static {
+        let c = self.counters.clone();
+        move || stats(&c)
+    }
+
     pub fn stats(&self) -> Stats {
         stats(&self.counters)
     }

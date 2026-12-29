@@ -76,6 +76,14 @@ impl Engine {
         self
     }
 
+    pub fn rule_labels(&self) -> Vec<(String, &'static str)> {
+        [&self.exec, &self.open, &self.connect]
+            .into_iter()
+            .flatten()
+            .map(|r| (r.id.clone(), r.severity.as_str()))
+            .collect()
+    }
+
     /// Swaps in new rules. Dedup state for surviving rule ids is kept.
     pub fn replace(&mut self, rules: RuleSet) {
         self.exec.clear();

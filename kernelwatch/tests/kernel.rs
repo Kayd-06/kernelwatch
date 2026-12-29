@@ -192,7 +192,14 @@ async fn agent_streams_enriched_ndjson() {
     use std::process::Stdio;
 
     let mut agent = Command::new(env!("CARGO_BIN_EXE_kernelwatch"))
-        .args(["--kube", "off", "--watch-path", "/tmp/kernelwatch-cli"])
+        .args([
+            "--kube",
+            "off",
+            "--metrics-addr",
+            "",
+            "--watch-path",
+            "/tmp/kernelwatch-cli",
+        ])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -237,7 +244,7 @@ fn real_shadow_read_raises_alert() {
     use std::process::Stdio;
 
     let mut agent = Command::new(env!("CARGO_BIN_EXE_kernelwatch"))
-        .args(["--kube", "off", "--output", "alerts"])
+        .args(["--kube", "off", "--metrics-addr", "", "--output", "alerts"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()

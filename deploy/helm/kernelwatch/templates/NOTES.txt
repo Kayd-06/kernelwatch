@@ -1,0 +1,18 @@
+{{- $name := include "kernelwatch.fullname" . -}}
+kernelwatch is deployed as a DaemonSet in namespace {{ .Release.Namespace }}.
+
+Check that it is running on every node:
+  kubectl -n {{ .Release.Namespace }} rollout status daemonset/{{ $name }}
+
+Follow its output:
+  kubectl -n {{ .Release.Namespace }} logs -f daemonset/{{ $name }}
+
+Inspect metrics:
+  kubectl -n {{ .Release.Namespace }} port-forward daemonset/{{ $name }} {{ .Values.metrics.port }}
+  curl -s localhost:{{ .Values.metrics.port }}/metrics
+
+The agent needs host PID access and eBPF capabilities, so the namespace must
+allow the "privileged" Pod Security level.
+{{- if .Values.security.privileged }}
+WARNING: security.privileged=true gives the agent full access to the node.
+{{- end }}
