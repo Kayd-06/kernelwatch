@@ -29,6 +29,8 @@ Raw results are in [`bench/results/`](../bench/results/). The CSVs hold one summ
 
 ## Agent overhead
 
+The agent and syscall tables in the next two sections were measured before argument capture and the `cred`, `ptrace`, `module` and `memfd` probes were added. [Cost of the newer probes](#cost-of-the-newer-probes) compares the two versions.
+
 [`bench/kwload.c`](../bench/kwload.c) generates load from 6 threads for 10 seconds per case, and each case starts a fresh release build of the agent. The agent runs with the default rules, `--kube off`, `--output all` to `/dev/null`, metrics on, and the dashboard server on with no clients.
 
 - `open` opens a file under the one watched prefix, so every open becomes an event.
@@ -74,22 +76,42 @@ The exec difference is within the noise of this machine, so these runs do not es
 
 ## Rule engine
 
-[`kernelwatch/benches/rules.rs`](../kernelwatch/benches/rules.rs) measures `Engine::evaluate` with criterion. Events do not match any rule except in the `hit` case, which raises an alert on every call. Synthetic rules are split evenly across the three event types, and the engine only checks rules of the event's type. Three runs.
+[`kernelwatch/benches/rules.rs`](../kernelwatch/benches/rules.rs) measures `Engine::evaluate` with criterion. Events do not match any rule except in the `hit` case, which raises an alert on every call. `default` is the 20 built-in rules. `shell-args` is a harmless `bash -c` command that goes through the regex rules; the other exec events carry no arguments. Before those rules were added, the 12-rule default took 203 ns for exec. Synthetic rules are split evenly across the three event types, and the engine only checks rules of the event's type. Three runs.
 
 | Rule set | Event | Time per event (ns) |
 | --- | --- | ---: |
-| default-12 | connect | 160 (159–160) |
-| default-12 | exec | 203 (203–214) |
-| default-12 | open | 102 (100–109) |
-| default-12 | hit | 552 (549–599) |
-| synthetic-100 | connect | 853 (848–854) |
-| synthetic-100 | exec | 1,307 (1,271–1,322) |
-| synthetic-100 | open | 947 (944–948) |
-| synthetic-1000 | connect | 10,024 (9,892–10,150) |
-| synthetic-1000 | exec | 14,740 (14,698–15,596) |
-| synthetic-1000 | open | 10,910 (10,816–11,027) |
+| default | connect | 163 (163–169) |
+| default | exec | 374 (374–375) |
+| default | open | 109 (104–126) |
+| default | hit | 589 (587–591) |
+| default | shell-args | 793 (785–812) |
+| synthetic-100 | connect | 886 (864–905) |
+| synthetic-100 | exec | 1,380 (1,363–1,398) |
+| synthetic-100 | open | 1,008 (952–1,662) |
+| synthetic-1000 | connect | 10,312 (10,169–10,342) |
+| synthetic-1000 | exec | 16,082 (15,680–16,346) |
+| synthetic-1000 | open | 11,564 (11,342–17,669) |
 
 Cost grows roughly linearly with the number of rules, because the engine scans every rule for the event type.
+
+## Cost of the newer probes
+
+```sh
+sudo python3 bench/run.py --agent target/release/kernelwatch --compare OLD_AGENT --out bench/results --runs 5
+```
+
+"Before" is commit `8d69682` and "after" adds argument capture, the new probes and eight rules. Both ran on the same machine in one session, alternating order between runs. Background traffic was 63 to 105 events per second.
+
+| Load | Target/s | Agent | Agent CPU % | RSS MiB | Dropped (total) | p50 µs | p99 µs |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| idle | 0 | before | 0.4 (0.2–0.4) | 18.8 (18.7–19.0) | 0 | 44 (43–46) | 246 (244–248) |
+| idle | 0 | after | 0.4 (0.3–0.5) | 22.4 (21.9–22.4) | 0 | 45 (44–46) | 247 (245–616) |
+| open | 10,000 | before | 5.2 (5.0–5.9) | 18.9 (18.8–18.9) | 0 | 34 (31–34) | 99 (96–214) |
+| open | 10,000 | after | 5.2 (5.1–5.8) | 22.2 (22.1–22.4) | 0 | 34 (34–36) | 99 (97–125) |
+| exec | 2,000 | before | 3.2 (3.1–3.4) | 20.2 (19.7–20.4) | 0 | 48 (45–62) | 563 (490–973) |
+| exec | 2,000 | after | 3.5 (3.4–3.8) | 22.9 (22.3–23.1) | 0 | 56 (51–122) | 500 (490–974) |
+
+At 2,000 execs per second, median CPU rose from 3.2% to 3.5% and median latency from 48 to 56 µs. Idle and open CPU did not measurably change. Memory grew by about 3 MiB. The workload runs `/bin/true` with no extra arguments, so long command lines and shell commands that reach the regex rules will cost more. The kernel-side cost of exec was not remeasured. Each exec record in the ring buffer grew from 312 to 1,416 bytes, so the buffer holds fewer execs during a burst.
 
 ## Caveats
 

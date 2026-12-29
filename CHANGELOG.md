@@ -20,3 +20,11 @@ All notable changes to kernelwatch are recorded here. The format follows [Keep a
 - `kernelwatch tui` terminal dashboard (#4).
 - Overhead benchmarks for the agent, the probes and the rule engine, documented in `docs/benchmarks.md` (#5).
 - One-command kind demo in `examples/kind-demo` (#5).
+- Command-line arguments on exec events, with `args` and `cmdline` rule fields and `contains`, `regex`, `args_contains`, `args_glob` and `args_regex` operators (#6).
+- Probes for credential changes, `ptrace` attach, kernel module loads, `memfd_create` and execution of unlinked files (#6).
+- Eight built-in rules, including `reverse-shell`, `fileless-exec` and `container-setuid-root`, for 20 in total (#6).
+- Three more steps in the kind demo (#6).
+
+### Changed
+
+- `shell-outbound-connection` is now medium severity. `reverse-shell` covers known command-line patterns (#6).

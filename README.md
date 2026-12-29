@@ -2,7 +2,7 @@
 
 kernelwatch is an eBPF runtime security agent for Kubernetes, written in Rust with [Aya](https://github.com/aya-rs/aya) and [kube-rs](https://github.com/kube-rs/kube). It works in the same space as Falco and Tetragon: probes in the kernel observe what processes do, and a userspace agent ties each event to the pod and container it came from.
 
-It traces process execution, outbound TCP connections and opens of sensitive files, checks them against YAML detection rules, and writes events and alerts as newline-delimited JSON. Alerts can also go to a webhook. A built-in web dashboard and a terminal UI show activity as it happens.
+It traces process execution with arguments, outbound TCP connections, opens of sensitive files, credential changes, `ptrace`, kernel module loads and fileless execution, checks them against YAML detection rules, and writes events and alerts as newline-delimited JSON. Alerts can also go to a webhook. A built-in web dashboard and a terminal UI show activity as it happens.
 
 ## Two-minute demo
 
@@ -10,7 +10,7 @@ It traces process execution, outbound TCP connections and opens of sensitive fil
 examples/kind-demo/run.sh
 ```
 
-This creates a kind cluster, installs kernelwatch and runs a harmless seven-step intrusion in a test pod, showing each alert as it fires. It then opens the dashboard. You need Docker, kind, kubectl and Helm on Linux. The first run also builds the image, which takes longer. See [the demo guide](examples/kind-demo/README.md).
+This creates a kind cluster, installs kernelwatch and runs a harmless ten-step intrusion in a test pod, showing each alert as it fires. It then opens the dashboard. You need Docker, kind, kubectl and Helm on Linux. The first run also builds the image, which takes longer. See [the demo guide](examples/kind-demo/README.md).
 
 Without a cluster, try `cargo run -p kernelwatch -- tui --replay examples/replay/incident.ndjson`.
 
@@ -28,6 +28,7 @@ flowchart LR
         LPM -->|match only| RB
         EXEC --> RB
         CONN --> RB
+        MORE["cred, ptrace, module, memfd<br/>tracepoints"] --> RB
     end
     subgraph Agent["Userspace (kernelwatch)"]
         DEC["Decode"]
@@ -58,11 +59,15 @@ flowchart LR
 
 | Event | Tracepoint | Notes |
 | --- | --- | --- |
-| `exec` | `sched:sched_process_exec` | Fires after a successful exec |
+| `exec` | `sched:sched_process_exec` | Fires after a successful exec. Reads arguments from `mm->arg_start` to `arg_end` and checks whether `mm->exe_file` is unlinked |
 | `connect` | `sock:inet_sock_set_state` | TCP transition from `CLOSE` to `SYN_SENT`, IPv4 and IPv6 |
 | `open` | `syscalls:sys_enter_openat`, plus `sys_enter_open` on x86_64 | Only paths matching a watched prefix leave the kernel |
+| `cred` | Entry and exit of `setuid`, `setgid`, `setreuid`, `setregid`, `setresuid`, `setresgid`, `capset`; entry of `execve` and `execveat` | Compares credentials before and after, and reports only real changes. The exec case covers setuid binaries |
+| `ptrace` | Entry and exit of `ptrace` | `PTRACE_ATTACH` and `PTRACE_SEIZE`, allowed or denied |
+| `module` | `module:module_load`, exit of `init_module` and `finit_module` | Loaded modules by name, and failed attempts. Skipped on kernels without module support |
+| `memfd` | Entry and exit of `memfd_create` | Creation of an anonymous memory file |
 
-The path filter is an LPM trie in the kernel, so an unmatched open costs one map lookup and never reaches userspace. If the path is not in memory yet when the syscall starts, the probe retries on `sys_exit_openat` (or `sys_exit_open`). At startup the agent checks each tracepoint layout against tracefs and reads `task_struct` offsets from kernel BTF to find the parent PID. It also holds one perf counter per CPU for the open probes, because some 7.0 and 7.1 kernels (Ubuntu bug 2170225) otherwise run those probes on CPU 0 only.
+The path filter is an LPM trie in the kernel, so an unmatched open costs one map lookup and never reaches userspace. If the path is not in memory yet when the syscall starts, the probe retries on `sys_exit_openat` (or `sys_exit_open`). At startup the agent checks each tracepoint layout against tracefs and reads kernel struct offsets from BTF. Every probe is a tracepoint; there are no kprobes. The agent also holds one perf counter per CPU for each syscall probe, because some 7.0 and 7.1 kernels (Ubuntu bug 2170225) otherwise run those probes on CPU 0 only.
 
 ### Attribution
 
@@ -217,10 +222,17 @@ Captured from a pod in a kind cluster, pretty-printed:
 | Field | Description |
 | --- | --- |
 | `time` | RFC 3339 UTC timestamp |
-| `type` | `exec`, `connect` or `open` |
+| `type` | `exec`, `connect`, `open`, `cred`, `ptrace`, `module` or `memfd` |
 | `filename` | `exec` and `open`: path, truncated at 255 bytes |
+| `args` | `exec`: up to 16 arguments within 1024 bytes, including `argv[0]`. Omitted when empty, as in older recordings |
+| `args_truncated` | `exec`: `true` when arguments were cut off. Omitted otherwise |
+| `unlinked_exe` | `exec`: name of the executed file when it has no link on disk, such as `memfd:payload` |
 | `dst_ip`, `dst_port` | `connect`: destination address and port |
 | `dfd`, `flags` | `open`: directory fd and open flags |
+| `syscall`, `old_*`, `new_*`, `to_root` | `cred`: the call, before and after values of `uid`, `euid`, `gid`, `egid` and `caps` (effective set, hex), and whether a non-root uid became 0 |
+| `request`, `target_pid`, `target_comm`, `success` | `ptrace`: `attach` or `seize` and the target. `target_comm` is omitted if the target is gone |
+| `module`, `taints`, `success` | `module`: module name (empty on failure) and taint flags |
+| `name`, `flags`, `fd` | `memfd`: requested name and flags, and the new fd or a negative errno |
 | `process.pid`, `tid`, `ppid` | Process, thread and parent ids in the agent's PID namespace |
 | `process.uid`, `gid` | Real user and group ids |
 | `process.comm` | Task name, up to 15 bytes |
@@ -245,7 +257,7 @@ rules:
   - id: curl-outside-cluster
     description: curl in a pod connected outside the cluster network
     severity: medium       # low | medium | high | critical
-    type: connect          # exec | open | connect
+    type: connect          # exec | open | connect | cred | ptrace | module | memfd
     mitre: [T1105]
     dedup_window: 5m
     match:
@@ -259,14 +271,36 @@ rules:
         - {field: pod, glob: "healthcheck-*"}
 ```
 
-- **Fields:** `comm`, `parent_comm`, `uid`, `namespace`, `pod`, `container`, `scope` (`host`, `container`, `pod`) on every type; `filename` on `exec` and `open`; `access` (`read` or `write`, from the open flags) on `open`; `dst_ip` and `dst_port` on `connect`.
-- **Operators:** `equals`, `in`, `prefix`, `suffix`, `glob` and `cidr`. The last four accept one value or a list. Conditions combine with `all`, `any` and `not`.
+- **Fields:** `comm`, `parent_comm`, `uid`, `namespace`, `pod`, `container`, `scope` (`host`, `container`, `pod`) on every type; `filename` on `exec` and `open`; `access` (`read` or `write`, from the open flags) on `open`; `dst_ip` and `dst_port` on `connect`. The other fields are listed below.
+- **Operators:** `equals`, `in`, `prefix`, `suffix`, `contains`, `glob`, `regex` and `cidr`. All but `equals` and `in` accept one value or a list. Boolean fields take `equals: true` or `false`. Conditions combine with `all`, `any` and `not`.
 - **Missing fields** never match, so `not` around one is true. `parent_comm` comes from processes the agent has already seen; in live mode it also checks `/proc`.
 - **Exceptions:** a rule does not fire when its `except` condition matches. `enabled: false` turns a rule off.
-- **Validation** happens at load time. Unknown fields, bad CIDRs, bad globs and operators that do not fit a field are rejected with the rule id.
+- **Validation** happens at load time. Unknown fields, bad CIDRs, bad globs, bad or oversized regexes and operators that do not fit a field are rejected with the rule id.
 - **Deduplication:** repeats of the same rule, cgroup, process name and target inside the window are suppressed. The next alert reports how many in `suppressed`.
 - **Reload:** the agent rereads `--rules` on `SIGHUP` and checks the file every 2 seconds. An invalid file is logged and the previous rules stay active.
 - **Kernel filter:** unless `--watch-path` is given, prefixes from `open` rules are added to the kernel filter. An `open` rule without an `equals`, `in` or `prefix` bound on `filename` only sees paths that are already watched.
+
+| Type | Extra fields |
+| --- | --- |
+| `exec` | `args` (matches if any argument does), `cmdline` (arguments joined by spaces), `args_truncated`, `unlinked_exe` |
+| `cred` | `syscall`, `old_` and `new_` for `uid`, `euid`, `gid`, `egid`, `to_root`, `caps_gained` |
+| `ptrace` | `request`, `target_pid`, `target_comm`, `success` |
+| `module` | `module`, `success` |
+| `memfd` | `name` |
+
+`args_contains`, `args_glob` and `args_regex` are shorthand for the same operators on `args`. Regexes use Rust syntax, run in linear time, are compiled at load, and are limited to 1024 bytes of pattern and 1 MiB compiled.
+
+```yaml
+  - id: tar-secrets
+    description: tar used on the secrets directory
+    severity: medium
+    type: exec
+    match:
+      all:
+        - {field: comm, equals: tar}
+        - {args_glob: '/run/secrets*'}
+        - {not: {field: cmdline, regex: '--exclude'}}
+```
 
 ### Built-in rules
 
@@ -279,15 +313,25 @@ rules:
 | `package-manager-in-container` | medium | exec | `apt`, `apk`, `dnf` and similar run in a container |
 | `crypto-mining-port` | high | connect | A container connects to a common mining pool port |
 | `api-server-access-from-pod` | high | connect | `kubectl` in a pod connects to an API port, or `curl`/`wget` to 6443 |
-| `shell-outbound-connection` | critical | connect | A shell process itself opens a TCP connection, as with `bash -i >& /dev/tcp/...` |
+| `shell-outbound-connection` | medium | connect | A shell process itself opens a TCP connection |
 | `netcat-in-container` | high | exec | `nc`, `ncat` or `socat` starts in a container |
 | `namespace-escape-tool` | critical | exec | `nsenter`, `chroot` or `unshare` runs in a container |
 | `cloud-metadata-access` | medium | connect | A container connects to the instance metadata address |
 | `exec-from-tmp` | medium | exec | A binary runs from `/tmp`, `/var/tmp` or `/dev/shm` in a container |
+| `reverse-shell` | critical | exec | Arguments match a reverse shell pattern for bash, `nc`, `socat` or an interpreter |
+| `download-pipe-to-shell` | high | exec | A shell command in a container pipes `curl` or `wget` into a shell |
+| `base64-payload-exec` | high | exec | A shell command decodes base64 and runs it |
+| `container-setuid-root` | high | cred | A non-root container process becomes root |
+| `ptrace-in-container` | high | ptrace | A container process tries to attach to another with `ptrace` |
+| `kernel-module-load` | high | module | A module load from a container, or from a host process other than `modprobe`, `systemd` and similar |
+| `fileless-exec` | critical | exec | A program runs from a memfd or a deleted file |
+| `chmod-setuid` | high | exec | `chmod` sets the setuid or setgid bit in a container |
 
-These are starting points. Most rely on the process name, which an attacker can change, and `shell-in-container` also fires for legitimate `kubectl exec` sessions and entrypoint scripts.
+[`examples/replay/probes.ndjson`](examples/replay/probes.ndjson) exercises the newer rules.
 
-Detections that need probes kernelwatch does not have yet: command-line matching (needs `argv` capture), privilege escalation through `setuid` or capability changes, `ptrace` injection, kernel module loading, direct `setns` calls, fileless execution through `memfd_create`, and log clearing through `unlink` or `truncate`.
+These rules are starting points. Most rely on the process name, which an attacker can change, and `shell-in-container` also fires for legitimate `kubectl exec` sessions and entrypoint scripts.
+
+Detections that need probes kernelwatch does not have yet: direct `setns` calls, `process_vm_writev`, direct `chmod` syscalls, and log clearing through `unlink` or `truncate`.
 
 ### Alert schema
 
@@ -418,7 +462,7 @@ Process names and paths are chosen by the processes being watched. The page inse
 
 ## Performance
 
-Measured on an 8 vCPU KVM guest running Linux 6.12. Values are medians of five runs, with the range in parentheses.
+Measured on an 8 vCPU KVM guest running Linux 6.12, before argument capture was added. Values are medians of five runs, with the range in parentheses.
 
 | Measurement | Result |
 | --- | --- |
@@ -430,12 +474,19 @@ Measured on an 8 vCPU KVM guest running Linux 6.12. Values are medians of five r
 | Added latency, unwatched `openat` | 0.27 µs (-0.02–0.32) |
 | Added latency, watched `openat` | 1.00 µs (0.40–1.18) |
 
+In a later side-by-side run, argument capture and the newer probes moved CPU at 2,000 execs/s from 3.2% to 3.5% and memory from about 19 to 22 MiB.
+
 [docs/benchmarks.md](docs/benchmarks.md) has the method, all results and the caveats.
 
 ## Limitations
 
 - `open` events record the attempt, with the path exactly as the caller passed it. Relative paths, symlinks and `..` segments are not resolved, and `openat2` is not traced. Treat the prefix filter as a volume control, not a security boundary.
 - `connect` events record the attempt, whether or not the handshake completes.
+- Arguments are recorded verbatim, so secrets passed on a command line end up in events, alerts and webhooks. Anything past 16 arguments or 1024 bytes is not seen, and commands typed into an interactive shell are only visible when they start a new process.
+- `cred` events cover the listed syscalls and exec. Changes made by `setfsuid`, `prctl` or a kernel exploit are not seen. libc applies `setuid` to every thread, which produces one event per thread.
+- If a `ptrace` target inside a nested PID namespace cannot be found, `target_pid` stays in the caller's numbering and `target_comm` is absent.
+- `fileless-exec` looks at the binary the kernel loaded. A script stored in a memfd is not flagged, because that binary is the interpreter. `execveat` with `AT_EMPTY_PATH` on an ordinary file is allowed.
+- `chmod-setuid` only recognises the `chmod` command.
 - If the agent runs in a nested PID namespace, processes outside that namespace are ignored.
 
 ## Testing
@@ -484,10 +535,12 @@ Done:
 - Helm chart, Prometheus metrics and signed releases
 - Web dashboard and terminal UI
 - Overhead benchmarks and a one-command `kind` demo
+- Command-line arguments and probes for privilege changes, `ptrace`, kernel modules and fileless execution
 
 Next:
 
-- More probes: command-line arguments, privilege changes, `ptrace` and `openat2`
+- More probes: `openat2`, `setns` and `chmod`
+- Redaction of secrets in captured arguments
 - Resolved file paths instead of the raw path passed to `openat`
 - A cluster-wide view that combines agents from every node
 - Faster rule matching for large rule sets

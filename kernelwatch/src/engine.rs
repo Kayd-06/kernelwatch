@@ -39,9 +39,7 @@ struct Seen {
 }
 
 pub struct Engine {
-    exec: Vec<Rule>,
-    open: Vec<Rule>,
-    connect: Vec<Rule>,
+    rules: [Vec<Rule>; EventType::ALL.len()],
     seen: HashMap<Key, Seen>,
     procs: HashMap<u32, String>,
     proc_fallback: bool,
@@ -50,17 +48,17 @@ pub struct Engine {
 
 fn target(b: &EventBody) -> String {
     match b {
-        EventBody::Exec { filename } | EventBody::Open { filename, .. } => filename.clone(),
+        EventBody::Exec { filename, .. } | EventBody::Open { filename, .. } => filename.clone(),
         EventBody::Connect { dst_ip, dst_port } => format!("{dst_ip} {dst_port}"),
+        EventBody::Memfd { name, .. } => name.clone(),
+        other => other.summary(),
     }
 }
 
 impl Engine {
     pub fn new(rules: RuleSet) -> Self {
         let mut e = Self {
-            exec: Vec::new(),
-            open: Vec::new(),
-            connect: Vec::new(),
+            rules: Default::default(),
             seen: HashMap::new(),
             procs: HashMap::new(),
             proc_fallback: false,
@@ -77,30 +75,22 @@ impl Engine {
     }
 
     pub fn rule_labels(&self) -> Vec<(String, &'static str)> {
-        [&self.exec, &self.open, &self.connect]
-            .into_iter()
+        self.rules
+            .iter()
             .flatten()
             .map(|r| (r.id.clone(), r.severity.as_str()))
             .collect()
     }
 
     pub fn rules(&self) -> impl Iterator<Item = &Rule> {
-        [&self.exec, &self.open, &self.connect]
-            .into_iter()
-            .flatten()
+        self.rules.iter().flatten()
     }
 
     /// Swaps in new rules. Dedup state for surviving rule ids is kept.
     pub fn replace(&mut self, rules: RuleSet) {
-        self.exec.clear();
-        self.open.clear();
-        self.connect.clear();
+        self.rules.iter_mut().for_each(Vec::clear);
         for r in rules.rules {
-            match r.event_type {
-                EventType::Exec => self.exec.push(r),
-                EventType::Open => self.open.push(r),
-                EventType::Connect => self.connect.push(r),
-            }
+            self.rules[r.event_type as usize].push(r);
         }
     }
 
@@ -132,11 +122,7 @@ impl Engine {
         }
         self.remember(p.pid, &p.comm);
 
-        let rules = match EventType::of(&event.body) {
-            EventType::Exec => &self.exec,
-            EventType::Open => &self.open,
-            EventType::Connect => &self.connect,
-        };
+        let rules = &self.rules[EventType::of(&event.body) as usize];
         let ctx = Ctx {
             event,
             parent_comm: parent.as_deref(),

@@ -85,6 +85,9 @@ pub struct Counts {
     pub exec: u64,
     pub open: u64,
     pub connect: u64,
+    /// cred, ptrace, module and memfd events together.
+    #[serde(default)]
+    pub other: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -117,11 +120,7 @@ pub struct Stats {
 }
 
 fn type_index(e: &Event) -> usize {
-    match EventType::of(&e.body) {
-        EventType::Exec => 0,
-        EventType::Open => 1,
-        EventType::Connect => 2,
-    }
+    EventType::of(&e.body) as usize
 }
 
 struct State {
@@ -218,12 +217,7 @@ impl Hub {
                 id: r.id.clone(),
                 description: r.description.clone(),
                 severity: r.severity,
-                event_type: match r.event_type {
-                    EventType::Exec => "exec",
-                    EventType::Open => "open",
-                    EventType::Connect => "connect",
-                }
-                .into(),
+                event_type: r.event_type.as_str().into(),
                 mitre: r.mitre.clone(),
                 hits: 0,
             })
@@ -253,10 +247,13 @@ impl Hub {
         match i {
             0 => s.stats.events.exec += 1,
             1 => s.stats.events.open += 1,
-            _ => s.stats.events.connect += 1,
+            2 => s.stats.events.connect += 1,
+            _ => s.stats.events.other += 1,
         }
         let bucket = &mut s.stats.history[HISTORY - 1];
-        bucket[i] += 1;
+        if i < 3 {
+            bucket[i] += 1;
+        }
         bucket[3] += alerts.len() as u32;
 
         s.in_second += 1;
@@ -466,7 +463,7 @@ pub(crate) mod tests {
         let hub = Arc::new(Hub::new(metrics, "node-a".into(), true));
         let mut engine = Engine::new(RuleSet::builtin());
         hub.set_rules(&engine);
-        let exec = |c: &str, f: &str| event(c, EventBody::Exec { filename: f.into() });
+        let exec = |c: &str, f: &str| event(c, EventBody::exec(f));
         let evs = [
             exec("nginx", "/usr/sbin/nginx"),
             exec("bash", "/bin/bash"),
@@ -520,7 +517,7 @@ pub(crate) mod tests {
         assert_eq!(st["events"]["exec"], 2);
         assert_eq!(st["alerts"], 3);
         assert_eq!(st["dropped"], 3);
-        assert_eq!(st["rules_loaded"], 12);
+        assert_eq!(st["rules_loaded"], 20);
         assert_eq!(st["history"][59], serde_json::json!([0, 0, 1, 1]));
         let rule = st["rules"]
             .as_array()
@@ -612,12 +609,7 @@ pub(crate) mod tests {
         let out = to_json(&crate::rules::tests::exec(evil));
         assert!(!out.contains(['<', '>', '&']));
         let back: Event = serde_json::from_str(&out).unwrap();
-        assert_eq!(
-            back.body,
-            EventBody::Exec {
-                filename: evil.into()
-            }
-        );
+        assert_eq!(back.body, EventBody::exec(evil));
         for (_, _, src) in ASSETS {
             for sink in [
                 "innerHTML",

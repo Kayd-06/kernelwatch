@@ -99,6 +99,22 @@ def agent_case(a, gen, d, run, op, rate):
             int(delta("events_dropped_total")), mean, quantile(m0, m1, 0.5), quantile(m0, m1, 0.99), background]
 
 
+def compare(a, gen, d):
+    """Alternates two agents so that drift on the machine affects both."""
+    with open(a.out + "/compare.csv", "w", newline="") as f:
+        w = csv.writer(f, lineterminator="\n")
+        w.writerow("run,agent,op,target_rate,achieved_rate,agent_cpu_pct,rss_mib,dropped,lat_p50_us,lat_p99_us,background_rate".split(","))
+        agents = [("before", a.compare), ("after", a.agent)]
+        for run in range(1, a.runs + 1):
+            for op, rate in [("idle", 0), ("open", 10000), ("exec", 2000)]:
+                for name, binary in agents[::1 if run % 2 else -1]:
+                    a.agent = binary
+                    r = agent_case(a, gen, d, run, op, rate)
+                    row = [run, name, op, rate, r[5], r[8], r[9], r[12], r[14], r[15], r[16]]
+                    w.writerow(row); f.flush()
+                    print(*row, file=sys.stderr)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--agent", required=True)
@@ -107,6 +123,8 @@ def main():
     ap.add_argument("--seconds", type=float, default=10)
     ap.add_argument("--threads", type=int, default=6)
     ap.add_argument("--smoke", action="store_true")
+    ap.add_argument("--compare", metavar="OLD_AGENT",
+                    help="alternate OLD_AGENT and --agent on a few key cases")
     a = ap.parse_args()
     a.agent = os.path.abspath(a.agent)
     here = os.path.dirname(os.path.abspath(__file__))
@@ -119,12 +137,17 @@ def main():
         cases = [("open", 1000), ("connect", 500), ("exec", 100)]
     lat = [("open", 20000, 10), ("connect", 5000, 1), ("exec", 1000, 1)]
 
+    if a.compare:
+        a.compare = os.path.abspath(a.compare)
     with tempfile.TemporaryDirectory(prefix="kwbench-") as d:
         gen = d + "/kwload"
         subprocess.run(["cc", "-O2", "-pthread", "-o", gen, here + "/kwload.c"], check=True)
         for sub in ("match", "other"):
             os.mkdir(f"{d}/{sub}")
             open(f"{d}/{sub}/file", "w").close()
+
+        if a.compare:
+            return compare(a, gen, d)
 
         with open(a.out + "/agent.csv", "w", newline="") as f:
             w = csv.writer(f, lineterminator="\n")

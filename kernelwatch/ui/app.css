@@ -143,7 +143,7 @@ tbody tr:hover, tbody tr:focus-visible { background: var(--bg3); outline-offset:
 .events td { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .events th:nth-child(1) { width: 120px; } .events th:nth-child(2) { width: 90px; } .events th:nth-child(3) { width: 170px; } .events th:nth-child(5) { width: 24%; } .events th:nth-child(6) { width: 18%; }
 .dim { color: var(--fg3); }
-.t-exec { color: var(--amber); } .t-open { color: var(--sage); } .t-connect { color: var(--clay); }
+.t-exec { color: var(--amber); } .t-open { color: var(--sage); } .t-connect { color: var(--clay); } .t-cred, .t-ptrace, .t-module, .t-memfd { color: var(--fg2); }
 .events tr.hit td:first-child { box-shadow: inset 2px 0 var(--s); }
 .events tr.hit td:last-child { color: var(--s); }
 .events tr.fresh { animation: enter .35s var(--ease); }

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Prints Markdown tables of medians and ranges from benchmark CSVs."""
-import csv, statistics, sys
+import csv, os, statistics, sys
 from collections import defaultdict
 
 
@@ -45,3 +45,10 @@ print("| --- | --- | ---: |")
 for (name,), rows in load("rules", ["benchmark"]).items():
     _, rules, ev = name.split("/")
     print(f"| {rules} | {ev} | {cell(rows, 'median_ns', nd=0)} |")
+
+if os.path.exists(f"{sys.argv[1]}/compare.csv"):
+    print("\n| Load | Target/s | Agent | Agent CPU % | RSS MiB | Dropped (total) | p50 µs | p99 µs |")
+    print("| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: |")
+    for (op, rate, agent), rows in load("compare", ["op", "target_rate", "agent"]).items():
+        print(f"| {op} | {int(rate):,} | {agent} | {cell(rows, 'agent_cpu_pct')} | {cell(rows, 'rss_mib')} | "
+              f"{sum(int(r['dropped']) for r in rows)} | {cell(rows, 'lat_p50_us', nd=0)} | {cell(rows, 'lat_p99_us', nd=0)} |")

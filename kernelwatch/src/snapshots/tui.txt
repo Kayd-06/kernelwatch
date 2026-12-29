@@ -1,4 +1,4 @@
- kernelwatch  replay node-a  rules 12  pods 0  dropped 3  connected
+ kernelwatch  replay node-a  rules 20  pods 0  dropped 3  connected
  Alerts 3 ────────────────────────────────────────────────────────   Events/s ────────────────────────────────
 ▌HIGH     crypto-mining-port  00:00:00                              exec                                  ██
           curl 203.0.113.9:3333 in shop/web-7d9f                    2                                     ██
@@ -20,7 +20,7 @@
                                                                     crypto-mining-port                   1
                                                                     shell-in-container                   1
                                                                     namespace-escape-tool                0
-                                                                    shell-outbound-connection            0
+                                                                    reverse-shell                        0
+                                                                    fileless-exec                        0
                                                                     netcat-in-container                  0
-                                                                    service-account-token-read           0
  j/k move  enter detail  / filter  p pause  esc back  q quit
