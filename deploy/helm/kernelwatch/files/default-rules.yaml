@@ -163,7 +163,7 @@ rules:
       any:
         - all:
             - {field: comm, in: [sh, bash, dash, ash, zsh, ksh]}
-            - {args_regex: ['>&?\s*/dev/(tcp|udp)/', '0<&\d+.*\d+<>\s*/dev/(tcp|udp)/', '/dev/(tcp|udp)/.*[<>]&\d', '\b(nc|ncat|netcat)\b[^|;]*\s-(e|c)\s*\S*/?sh\b']}
+            - {args_regex: ['>&\s*/dev/(tcp|udp)/', '(ba|da|z|k)?sh\s+-i\b.*>\s*/dev/(tcp|udp)/', '0<&\d+.*/dev/(tcp|udp)/', '/dev/(tcp|udp)/.*([012][<>]&[0-9]|>&)', '\b(nc|ncat|netcat)\b[^|;]*\s-(e|c)\s*\S*/?sh\b']}
         - all:
             - {field: comm, in: [nc, ncat, netcat, nc.openbsd, nc.traditional]}
             - {args_regex: ['^-[a-zA-Z]*[ec]$', '^--(exec|sh-exec|lua-exec)(=|$)']}
