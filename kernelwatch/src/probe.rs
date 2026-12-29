@@ -137,11 +137,25 @@ fn kernel_config(btf: &Btf) -> Result<Config> {
     Ok(cfg)
 }
 
+fn install_prefixes(ebpf: &mut Ebpf, old: &PathFilter, new: &PathFilter) -> Result<()> {
+    let mut map: LpmTrie<_, [u8; PREFIX_LEN], u32> =
+        LpmTrie::try_from(ebpf.map_mut(MAP_PREFIXES).context("missing PREFIXES map")?)?;
+    for e in old.entries().iter().filter(|e| !new.entries().contains(e)) {
+        map.remove(&Key::new(e.prefix_bits, e.data))?;
+    }
+    for (i, e) in new.entries().iter().enumerate() {
+        map.insert(&Key::new(e.prefix_bits, e.data), &(i as u32), 0)
+            .with_context(|| format!("install prefix {}", e.prefix))?;
+    }
+    Ok(())
+}
+
 /// Attached probes. Dropping this detaches them.
 pub struct Probes {
     ring: AsyncFd<RingBuf<MapData>>,
     dropped: PerCpuArray<MapData, u64>,
-    _ebpf: Ebpf,
+    prefixes: PathFilter,
+    ebpf: Ebpf,
 }
 
 impl Probes {
@@ -173,13 +187,7 @@ impl Probes {
             Array::try_from(ebpf.map_mut(MAP_CONFIG).context("missing CONFIG map")?)?;
         map.set(0, &config, 0)?;
 
-        let mut prefixes: LpmTrie<_, [u8; PREFIX_LEN], u32> =
-            LpmTrie::try_from(ebpf.map_mut(MAP_PREFIXES).context("missing PREFIXES map")?)?;
-        for (i, e) in filter.entries().iter().enumerate() {
-            prefixes
-                .insert(&Key::new(e.prefix_bits, e.data), &(i as u32), 0)
-                .with_context(|| format!("install prefix {}", e.prefix))?;
-        }
+        install_prefixes(&mut ebpf, &PathFilter::default(), filter)?;
 
         let ring = RingBuf::try_from(ebpf.take_map(MAP_EVENTS).context("missing EVENTS map")?)?;
         let dropped =
@@ -205,7 +213,8 @@ impl Probes {
             // SAFETY: `RingBuf` owns its map fd and keeps it open until dropped.
             ring: unsafe { AsyncFd::register_with_interest(ring, Interest::READABLE)? },
             dropped,
-            _ebpf: ebpf,
+            prefixes: filter.clone(),
+            ebpf,
         })
     }
 
@@ -227,6 +236,13 @@ impl Probes {
                 return Ok(());
             }
         }
+    }
+
+    /// Replaces the in-kernel path filter without reattaching.
+    pub fn set_filter(&mut self, filter: &PathFilter) -> Result<()> {
+        install_prefixes(&mut self.ebpf, &self.prefixes, filter)?;
+        self.prefixes = filter.clone();
+        Ok(())
     }
 
     pub fn dropped(&self) -> Result<u64> {

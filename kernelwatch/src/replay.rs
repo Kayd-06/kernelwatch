@@ -2,7 +2,7 @@
 
 use crate::{
     cgroup::CgroupIndex,
-    event::{EventBody, RawEvent},
+    event::{Event, EventBody, RawEvent},
     filter::PathFilter,
     kube::{PodIndex, PodInfo},
     pipeline::{Pipeline, emit},
@@ -39,6 +39,17 @@ pub fn replay(
     out: &mut impl Write,
     filter: Option<&PathFilter>,
 ) -> Result<u64> {
+    let n = replay_with(input, filter, |event, _| Ok(emit(out, &event)?))?;
+    out.flush()?;
+    Ok(n)
+}
+
+/// Like [`replay`], but hands each event and its `ktime_ns` to `sink`.
+pub fn replay_with(
+    input: impl BufRead,
+    filter: Option<&PathFilter>,
+    mut sink: impl FnMut(Event, u64) -> Result<()>,
+) -> Result<u64> {
     let mut pipeline = Pipeline::new(CgroupIndex::fixed(), PodIndex::default(), 0);
     let mut emitted = 0;
     for (n, line) in input.lines().enumerate() {
@@ -60,13 +71,13 @@ pub fn replay(
                 {
                     continue;
                 }
+                let now = raw.ktime_ns;
                 let event = pipeline.handle(&raw.encode())?;
-                emit(out, &event)?;
+                sink(event, now)?;
                 emitted += 1;
             }
         }
     }
-    out.flush()?;
     Ok(emitted)
 }
 

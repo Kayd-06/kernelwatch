@@ -2,7 +2,7 @@
 
 kernelwatch is an eBPF runtime security agent for Kubernetes, written in Rust with [Aya](https://github.com/aya-rs/aya) and [kube-rs](https://github.com/kube-rs/kube). It works in the same space as Falco and Tetragon: probes in the kernel observe what processes do, and a userspace agent ties each event to the pod and container it came from.
 
-This first milestone covers the data path. It traces process execution, outbound TCP connections and opens of sensitive files, and writes enriched events as newline-delimited JSON. Detection rules and alerting come next (see the [roadmap](#roadmap)).
+It traces process execution, outbound TCP connections and opens of sensitive files, checks them against YAML detection rules, and writes events and alerts as newline-delimited JSON. Alerts can also go to a webhook.
 
 ## Architecture
 
@@ -27,11 +27,14 @@ flowchart LR
         DEC --> ENR
         CG --> ENR
         PODS --> ENR
-    end
     RB --> DEC
     REPLAY["--replay file"] --> DEC
     API["Kubernetes API"] -->|watch pods on node| PODS
-    ENR --> OUT["NDJSON on stdout"]
+        RULES["Rule engine"]
+        ENR --> RULES
+    end
+    RULES -->|alerts| HOOK["Webhook"]
+    RULES --> OUT["NDJSON on stdout"]
 ```
 
 | Crate | Role |
@@ -95,6 +98,11 @@ sudo KUBECONFIG=$HOME/.kube/config ./target/release/kernelwatch \
 | `--cgroup-root DIR` | cgroup v2 mount point |
 | `--ebpf-object FILE` | Load probes from a file instead of the embedded object |
 | `--record FILE` | Save raw events in the replay format |
+| `--rules FILE` | YAML detection rules instead of the built-in set |
+| `--validate-rules` | Check `--rules` and exit |
+| `--output all\|alerts\|events` | What to print. `events` turns detection off |
+| `--alert-webhook URL` | POST alerts to a webhook |
+| `--webhook-format json\|slack` | Webhook payload format |
 | `--replay FILE` | Run a recording through the pipeline without touching the kernel |
 
 Logs go to stderr and respect `RUST_LOG`. The watcher needs `list` and `watch` on pods.
@@ -153,6 +161,122 @@ Captured from a pod in a kind cluster, pretty-printed:
 | `workload.cgroup_path`, `container_id`, `pod_uid` | Present when known |
 | `workload.namespace`, `pod`, `container` | Present for `pod` scope. `container` is omitted until the API reports its id |
 
+## Detection rules
+
+Every enriched event is checked against a set of YAML rules. The built-in set lives in [`kernelwatch/rules/default.yaml`](kernelwatch/rules/default.yaml). `--rules FILE` replaces it.
+
+```sh
+cargo run -p kernelwatch -- --replay examples/replay/detections.ndjson --output alerts
+kernelwatch --rules my-rules.yaml --validate-rules
+sudo kernelwatch --rules my-rules.yaml --output alerts
+```
+
+```yaml
+dedup_window: 60s          # default for all rules; 0 disables
+rules:
+  - id: curl-outside-cluster
+    description: curl in a pod connected outside the cluster network
+    severity: medium       # low | medium | high | critical
+    type: connect          # exec | open | connect
+    mitre: [T1105]
+    dedup_window: 5m
+    match:
+      all:
+        - {field: scope, equals: pod}
+        - {field: comm, in: [curl, wget]}
+        - {not: {field: dst_ip, cidr: [10.0.0.0/8, 172.16.0.0/12]}}
+    except:
+      any:
+        - {field: namespace, equals: monitoring}
+        - {field: pod, glob: "healthcheck-*"}
+```
+
+- **Fields:** `comm`, `parent_comm`, `uid`, `namespace`, `pod`, `container`, `scope` (`host`, `container`, `pod`) on every type; `filename` on `exec` and `open`; `access` (`read` or `write`, from the open flags) on `open`; `dst_ip` and `dst_port` on `connect`.
+- **Operators:** `equals`, `in`, `prefix`, `suffix`, `glob` and `cidr`. The last four accept one value or a list. Conditions combine with `all`, `any` and `not`.
+- **Missing fields** never match, so `not` around one is true. `parent_comm` comes from processes the agent has already seen; in live mode it also checks `/proc`.
+- **Exceptions:** a rule does not fire when its `except` condition matches. `enabled: false` turns a rule off.
+- **Validation** happens at load time. Unknown fields, bad CIDRs, bad globs and operators that do not fit a field are rejected with the rule id.
+- **Deduplication:** repeats of the same rule, cgroup, process name and target inside the window are suppressed. The next alert reports how many in `suppressed`.
+- **Reload:** the agent rereads `--rules` on `SIGHUP` and checks the file every 2 seconds. An invalid file is logged and the previous rules stay active.
+- **Kernel filter:** unless `--watch-path` is given, prefixes from `open` rules are added to the kernel filter. An `open` rule without an `equals`, `in` or `prefix` bound on `filename` only sees paths that are already watched.
+
+### Built-in rules
+
+| Rule | Severity | Type | Fires when |
+| --- | --- | --- | --- |
+| `shell-in-container` | medium | exec | A shell starts in a container (not from another shell, not in `kube-system`) |
+| `read-shadow` | high | open | `/etc/shadow` or `/etc/gshadow` is opened in a container, or by a generic file tool on the host |
+| `service-account-token-read` | high | open | A shell, interpreter or common file tool opens the service account token |
+| `write-below-etc` | medium | open | A file below `/etc` is opened for writing in a container |
+| `package-manager-in-container` | medium | exec | `apt`, `apk`, `dnf` and similar run in a container |
+| `crypto-mining-port` | high | connect | A container connects to a common mining pool port |
+| `api-server-access-from-pod` | high | connect | `kubectl` in a pod connects to an API port, or `curl`/`wget` to 6443 |
+| `shell-outbound-connection` | critical | connect | A shell process itself opens a TCP connection, as with `bash -i >& /dev/tcp/...` |
+| `netcat-in-container` | high | exec | `nc`, `ncat` or `socat` starts in a container |
+| `namespace-escape-tool` | critical | exec | `nsenter`, `chroot` or `unshare` runs in a container |
+| `cloud-metadata-access` | medium | connect | A container connects to the instance metadata address |
+| `exec-from-tmp` | medium | exec | A binary runs from `/tmp`, `/var/tmp` or `/dev/shm` in a container |
+
+These are starting points. Most rely on the process name, which an attacker can change, and `shell-in-container` also fires for legitimate `kubectl exec` sessions and entrypoint scripts.
+
+Detections that need probes kernelwatch does not have yet: command-line matching (needs `argv` capture), privilege escalation through `setuid` or capability changes, `ptrace` injection, kernel module loading, direct `setns` calls, fileless execution through `memfd_create`, and log clearing through `unlink` or `truncate`.
+
+### Alert schema
+
+Captured from a pod in a kind cluster, pretty-printed:
+
+```json
+{
+  "kind": "alert",
+  "time": "2026-12-29T13:24:11.737331Z",
+  "rule_id": "service-account-token-read",
+  "description": "Kubernetes service account token opened by a shell or common tool",
+  "severity": "high",
+  "mitre": [
+    "T1528",
+    "T1552.007"
+  ],
+  "suppressed": 0,
+  "event": {
+    "time": "2026-12-29T13:24:11.737331Z",
+    "type": "open",
+    "filename": "/var/run/secrets/kubernetes.io/serviceaccount/token",
+    "dfd": -100,
+    "flags": 32768,
+    "process": {
+      "pid": 1907879,
+      "tid": 1907879,
+      "ppid": 1907873,
+      "uid": 100,
+      "gid": 101,
+      "comm": "cat"
+    },
+    "workload": {
+      "scope": "pod",
+      "cgroup_id": 60363,
+      "cgroup_path": "/docker/b80a4792a1db289479c02ff3dc1e43d0ff41bbd642a2637255d87849aa7544c1/kubelet.slice/kubelet-kubepods.slice/kubelet-kubepods-besteffort.slice/kubelet-kubepods-besteffort-pod2e601c07_5f22_4d4f_bfa2_c15e26508425.slice/cri-containerd-9fb96c1576a7b9dd289f144810ded64852fbff9e673362da905f167f90760612.scope",
+      "container_id": "9fb96c1576a7b9dd289f144810ded64852fbff9e673362da905f167f90760612",
+      "pod_uid": "2e601c07-5f22-4d4f-bfa2-c15e26508425",
+      "namespace": "shop",
+      "pod": "checkout",
+      "container": "checkout"
+    }
+  }
+}
+```
+
+Alerts share stdout with events and are identified by `"kind": "alert"`. `event` holds the full triggering event.
+
+### Webhook alerts
+
+```sh
+export KERNELWATCH_WEBHOOK_URL=https://alerts.example.com/hook   # or --alert-webhook
+export KERNELWATCH_WEBHOOK_SECRET=...                            # optional
+sudo --preserve-env=KERNELWATCH_WEBHOOK_URL,KERNELWATCH_WEBHOOK_SECRET kernelwatch --webhook-format slack
+```
+
+Each alert is sent as one HTTP POST, either as the alert JSON (`json`) or as a Slack incoming-webhook message (`slack`). With a secret set, `X-Kernelwatch-Signature: sha256=<hex>` carries the HMAC-SHA256 of the body. Network errors, timeouts, 408, 429 and 5xx responses are retried up to four attempts in total with exponential backoff. Delivery runs in the background behind a queue of 1024 alerts; when it is full, new alerts are dropped from the webhook and counted, but still reach stdout. Logs show only the scheme and host of the URL.
+
 ## Limitations
 
 - `open` events record the attempt, with the path exactly as the caller passed it. Relative paths, symlinks and `..` segments are not resolved, and `openat2` is not traced. Treat the prefix filter as a volume control, not a security boundary.
@@ -173,7 +297,7 @@ The kernel tests are `#[ignore]` by default. CI runs them on every pull request.
 
 ## Roadmap
 
-- YAML detection rule engine with webhook alerts
+- More probes: command-line arguments, privilege changes and `ptrace`
 - DaemonSet, Helm chart, Prometheus metrics and a signed release pipeline
 - An interactive web dashboard and a terminal UI
 - Overhead benchmarks and a one-command `kind` attack demo

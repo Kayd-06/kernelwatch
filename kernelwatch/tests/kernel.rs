@@ -229,3 +229,67 @@ async fn agent_streams_enriched_ndjson() {
     assert_eq!(event["workload"]["cgroup_path"], own_cgroup().1);
     assert!(status.success(), "{rest:?}");
 }
+
+#[test]
+#[ignore = "needs root; run with cargo xtask test-ebpf"]
+fn real_shadow_read_raises_alert() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let mut agent = Command::new(env!("CARGO_BIN_EXE_kernelwatch"))
+        .args(["--kube", "off", "--output", "alerts"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut logs = BufReader::new(agent.stderr.take().unwrap()).lines();
+    assert!(
+        logs.by_ref()
+            .any(|l| l.unwrap().contains("kernelwatch running")),
+        "agent exited before attaching"
+    );
+
+    let child = Command::new("cat")
+        .arg("/etc/shadow")
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    assert!(child.wait_with_output().unwrap().status.success());
+
+    let stdout = agent.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if v["event"]["process"]["pid"] == pid {
+                let _ = tx.send(v);
+                return;
+            }
+        }
+    });
+    let got = rx.recv_timeout(Duration::from_secs(10));
+    let _ = agent.kill();
+    let _ = agent.wait();
+    let alert = got.expect("alert for cat /etc/shadow");
+    println!("{alert}");
+    assert_eq!(alert["kind"], "alert");
+    assert_eq!(alert["rule_id"], "read-shadow");
+    assert_eq!(alert["event"]["filename"], "/etc/shadow");
+}
+
+#[tokio::test]
+#[ignore = "needs root; run with cargo xtask test-ebpf"]
+async fn filter_can_be_replaced_live() {
+    let dir = format!("/tmp/kernelwatch-swap-{}/", std::process::id());
+    let mut probes =
+        Probes::attach(None, &PathFilter::new([format!("{dir}old")]).unwrap()).unwrap();
+    probes
+        .set_filter(&PathFilter::new([format!("{dir}new")]).unwrap())
+        .unwrap();
+    openat(&format!("{dir}old"));
+    let new = format!("{dir}new");
+    openat(&new);
+    let seen = collect_until(&mut probes, |s| s.iter().any(|e| opened(e) == Some(&new))).await;
+    assert!(seen.iter().filter_map(opened).all(|p| p == new));
+}
