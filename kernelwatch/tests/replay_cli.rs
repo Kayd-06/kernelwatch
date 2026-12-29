@@ -7,6 +7,7 @@ const SAMPLE: &str = concat!(
 
 fn run(args: &[&str]) -> std::process::Output {
     Command::new(env!("CARGO_BIN_EXE_kernelwatch"))
+        .args(["--output", "events"])
         .args(args)
         .output()
         .unwrap()

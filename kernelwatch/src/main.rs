@@ -2,19 +2,22 @@ use anyhow::{Context, Result};
 use clap::{Parser, ValueEnum};
 use kernelwatch::{
     cgroup::CgroupIndex,
-    event::RawEvent,
+    engine::Engine,
     event::Scope,
-    filter::PathFilter,
+    event::{Event, RawEvent},
+    filter::{DEFAULT_PREFIXES, PathFilter},
     kube::{PodIndex, PodInfo, watch_node},
     pipeline::{Pipeline, emit},
     probe::{Probes, epoch_offset_ns},
-    replay::{Record, replay},
+    replay::{Record, replay_with},
+    rules::RuleSet,
+    webhook::{self, Webhook},
 };
 use std::{
     collections::{HashMap, HashSet},
     fs::File,
     io::{self, BufReader, BufWriter, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::Duration,
 };
 use tokio::signal::unix::{SignalKind, signal};
@@ -29,6 +32,16 @@ enum KubeMode {
     Off,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Output {
+    /// Events and alerts.
+    All,
+    /// Alerts only.
+    Alerts,
+    /// Events only; detection is off.
+    Events,
+}
+
 /// eBPF runtime security agent for Kubernetes. Writes NDJSON events to stdout.
 #[derive(Parser)]
 #[command(version)]
@@ -36,6 +49,26 @@ struct Cli {
     /// Replay recorded events from FILE instead of attaching probes.
     #[arg(long, value_name = "FILE")]
     replay: Option<PathBuf>,
+
+    /// YAML detection rules. Replaces the built-in set. Reloaded on change or SIGHUP.
+    #[arg(long, value_name = "FILE")]
+    rules: Option<PathBuf>,
+
+    /// Check the rule file and exit.
+    #[arg(long, requires = "rules")]
+    validate_rules: bool,
+
+    /// What to write to stdout.
+    #[arg(long, value_enum, default_value = "all")]
+    output: Output,
+
+    /// POST alerts to URL. Prefer the environment variable for secret URLs.
+    #[arg(long, value_name = "URL", env = webhook::URL_ENV, hide_env_values = true)]
+    alert_webhook: Option<String>,
+
+    /// Webhook payload format.
+    #[arg(long, value_enum, default_value = "json", requires = "alert_webhook")]
+    webhook_format: webhook::Format,
 
     /// Path prefix to watch for openat. Repeatable. Replaces the default list.
     #[arg(long = "watch-path", value_name = "PREFIX")]
@@ -77,22 +110,77 @@ async fn main() -> Result<()> {
         .with_ansi(io::IsTerminal::is_terminal(&io::stderr()))
         .init();
 
-    let filter = if cli.watch_paths.is_empty() {
-        PathFilter::defaults()
-    } else {
-        PathFilter::new(&cli.watch_paths)?
+    let (rules, source) = load_rules(cli.rules.as_deref())?;
+    if cli.validate_rules {
+        println!("{} rules valid", rules.rules.len());
+        return Ok(());
+    }
+    if cli.output == Output::Events && (cli.rules.is_some() || cli.alert_webhook.is_some()) {
+        anyhow::bail!(
+            "--output events disables detection and cannot be combined with rules or a webhook"
+        );
+    }
+    let filter = build_filter(&cli, &rules)?;
+    let hook = match &cli.alert_webhook {
+        Some(url) => {
+            let mut cfg = webhook::Config::new(url.clone());
+            cfg.format = cli.webhook_format;
+            cfg.secret = std::env::var(webhook::SECRET_ENV)
+                .ok()
+                .filter(|s| !s.is_empty());
+            let signed = cfg.secret.is_some();
+            let hook = Webhook::start(cfg)?;
+            tracing::info!(
+                target_origin = hook.origin(),
+                signed,
+                "alert webhook enabled"
+            );
+            Some(hook)
+        }
+        None => None,
+    };
+    let engine = (cli.output != Output::Events).then(|| {
+        tracing::info!(rules = rules.rules.len(), "detection rules loaded");
+        let e = Engine::new(rules);
+        if cli.replay.is_none() {
+            e.with_proc_fallback()
+        } else {
+            e
+        }
+    });
+    let mut out = BufWriter::new(io::stdout());
+    let mut sink = Sink {
+        out: &mut out,
+        output: cli.output,
+        engine,
+        hook,
+        alerts: 0,
     };
 
-    let mut out = BufWriter::new(io::stdout());
     let result = match &cli.replay {
         Some(path) => {
             let input = File::open(path).with_context(|| format!("open {}", path.display()))?;
             let filter = (!cli.watch_paths.is_empty()).then_some(&filter);
-            replay(BufReader::new(input), &mut out, filter)
-                .map(|n| tracing::info!(events = n, "replay finished"))
+            replay_with(BufReader::new(input), filter, |e, now| {
+                Ok(sink.handle(&e, now)?)
+            })
+            .and_then(|n| {
+                sink.out.flush()?;
+                tracing::info!(events = n, alerts = sink.alerts, "replay finished");
+                Ok(())
+            })
         }
-        None => live(&cli, &filter, &mut out).await,
+        None => live(&cli, &filter, source, &mut sink).await,
     };
+    if let Some(hook) = sink.hook.take() {
+        let s = hook.shutdown(Duration::from_secs(10)).await;
+        tracing::info!(
+            sent = s.sent,
+            failed = s.failed,
+            dropped = s.dropped,
+            "webhook stopped"
+        );
+    }
     match result {
         // The reader of stdout went away, e.g. `| head`.
         Err(e)
@@ -102,6 +190,81 @@ async fn main() -> Result<()> {
             Ok(())
         }
         other => other,
+    }
+}
+
+fn load_rules(path: Option<&Path>) -> Result<(RuleSet, String)> {
+    let Some(path) = path else {
+        return Ok((RuleSet::builtin(), String::new()));
+    };
+    let ctx = || format!("load rules from {}", path.display());
+    let text = std::fs::read_to_string(path).with_context(ctx)?;
+    Ok((RuleSet::parse(&text).with_context(ctx)?, text))
+}
+
+/// Explicit `--watch-path` wins. Otherwise the defaults plus whatever the
+/// `open` rules need.
+fn build_filter(cli: &Cli, rules: &RuleSet) -> Result<PathFilter> {
+    if !cli.watch_paths.is_empty() {
+        return Ok(PathFilter::new(&cli.watch_paths)?);
+    }
+    let (mut prefixes, unbounded) = rules.watch_prefixes();
+    if cli.replay.is_none() {
+        for id in unbounded {
+            tracing::warn!(
+                rule = id,
+                "open rule has no path prefix and only sees watched paths"
+            );
+        }
+    }
+    prefixes.extend(DEFAULT_PREFIXES.iter().map(|s| s.to_string()));
+    PathFilter::new(prefixes).context("build kernel path filter from rules")
+}
+
+struct Sink<'a, W: Write> {
+    out: &'a mut W,
+    output: Output,
+    engine: Option<Engine>,
+    hook: Option<Webhook>,
+    alerts: u64,
+}
+
+impl<W: Write> Sink<'_, W> {
+    fn handle(&mut self, event: &Event, now_ns: u64) -> io::Result<()> {
+        if self.output != Output::Alerts {
+            emit(self.out, event)?;
+        }
+        let Some(engine) = self.engine.as_mut() else {
+            return Ok(());
+        };
+        for alert in engine.evaluate(event, now_ns) {
+            serde_json::to_writer(&mut *self.out, &alert)?;
+            self.out.write_all(b"\n")?;
+            self.alerts += 1;
+            if let Some(hook) = &self.hook {
+                hook.send(alert);
+            }
+        }
+        Ok(())
+    }
+}
+
+fn reload(cli: &Cli, source: &mut String, probes: &mut Probes, engine: &mut Engine) {
+    let Some(path) = cli.rules.as_deref() else {
+        return;
+    };
+    let result = (|| {
+        let text = std::fs::read_to_string(path)?;
+        // Remember rejected content too, so it is reported once.
+        source.clone_from(&text);
+        let rules = RuleSet::parse(&text)?;
+        probes.set_filter(&build_filter(cli, &rules)?)?;
+        tracing::info!(rules = rules.rules.len(), "detection rules reloaded");
+        engine.replace(rules);
+        anyhow::Ok(())
+    })();
+    if let Err(e) = result {
+        tracing::error!("keeping previous rules: {e:#}");
     }
 }
 
@@ -126,7 +289,15 @@ impl Recorder {
     }
 }
 
-async fn live(cli: &Cli, filter: &PathFilter, out: &mut impl Write) -> Result<()> {
+async fn live(
+    cli: &Cli,
+    filter: &PathFilter,
+    mut source: String,
+    sink: &mut Sink<'_, impl Write>,
+) -> Result<()> {
+    let mut sighup = signal(SignalKind::hangup())?;
+    let mut poll = tokio::time::interval(Duration::from_secs(2));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut sigterm = signal(SignalKind::terminate())?;
     let mut sigint = signal(SignalKind::interrupt())?;
 
@@ -170,6 +341,21 @@ async fn live(cli: &Cli, filter: &PathFilter, out: &mut impl Write) -> Result<()
         tokio::select! {
             _ = sigint.recv() => break,
             _ = sigterm.recv() => break,
+            _ = sighup.recv() => {
+                if let Some(engine) = sink.engine.as_mut() {
+                    reload(cli, &mut source, &mut probes, engine);
+                }
+                continue;
+            }
+            _ = poll.tick(), if cli.rules.is_some() => {
+                // Polling by content also follows Kubernetes ConfigMap symlink swaps.
+                if let (Some(path), Some(engine)) = (&cli.rules, sink.engine.as_mut())
+                    && std::fs::read_to_string(path).is_ok_and(|t| t != source)
+                {
+                    reload(cli, &mut source, &mut probes, engine);
+                }
+                continue;
+            }
             res = probes.next_batch(|r| batch.push(r.to_vec())) => res?,
         }
         for record in batch.drain(..) {
@@ -180,6 +366,7 @@ async fn live(cli: &Cli, filter: &PathFilter, out: &mut impl Write) -> Result<()
                     continue;
                 }
             };
+            let now = raw.ktime_ns;
             let event = pipeline.enrich(raw.clone());
             if cli.containers_only && event.workload.scope == Scope::Host {
                 continue;
@@ -205,15 +392,22 @@ async fn live(cli: &Cli, filter: &PathFilter, out: &mut impl Write) -> Result<()
                 }
                 r.write(&Record::Event(raw))?;
             }
-            emit(out, &event)?;
+            sink.handle(&event, now)?;
             emitted += 1;
         }
-        out.flush()?;
+        sink.out.flush()?;
         if let Some(r) = recorder.as_mut() {
             r.out.flush()?;
         }
     }
     let dropped = probes.dropped()?;
-    tracing::info!(emitted, dropped, "kernelwatch stopped");
+    let suppressed = sink.engine.as_ref().map_or(0, |e| e.suppressed_total);
+    tracing::info!(
+        emitted,
+        dropped,
+        alerts = sink.alerts,
+        suppressed,
+        "kernelwatch stopped"
+    );
     Ok(())
 }
