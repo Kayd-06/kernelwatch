@@ -1,0 +1,263 @@
+//! Loading and attaching the eBPF probes.
+
+use crate::{btf::Btf, filter::PathFilter};
+use anyhow::{Context, Result, bail, ensure};
+use aya::{
+    Ebpf,
+    maps::{
+        Array, MapData, PerCpuArray, RingBuf,
+        lpm_trie::{Key, LpmTrie},
+    },
+    programs::TracePoint,
+};
+use kernelwatch_common::*;
+use std::{fs, path::Path};
+use tokio::io::{Interest, unix::AsyncFd};
+
+static EMBEDDED: &[u8] = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/kernelwatch.o"));
+
+struct Probe {
+    program: &'static str,
+    category: &'static str,
+    name: &'static str,
+    /// Field offsets hard-coded in `kernelwatch-ebpf`.
+    fields: &'static [(&'static str, u32)],
+}
+
+impl Probe {
+    /// `open` does not exist on architectures such as arm64.
+    fn enabled(&self) -> bool {
+        self.program != "on_open" || cfg!(target_arch = "x86_64")
+    }
+}
+
+const PROBES: [Probe; 4] = [
+    Probe {
+        program: "on_exec",
+        category: "sched",
+        name: "sched_process_exec",
+        fields: &[("filename", 8)],
+    },
+    Probe {
+        program: "on_connect",
+        category: "sock",
+        name: "inet_sock_set_state",
+        fields: &[
+            ("oldstate", 16),
+            ("newstate", 20),
+            ("dport", 26),
+            ("family", 28),
+            ("protocol", 30),
+            ("daddr", 36),
+            ("daddr_v6", 56),
+        ],
+    },
+    Probe {
+        program: "on_openat",
+        category: "syscalls",
+        name: "sys_enter_openat",
+        fields: &[("dfd", 16), ("filename", 24), ("flags", 32)],
+    },
+    Probe {
+        program: "on_open",
+        category: "syscalls",
+        name: "sys_enter_open",
+        fields: &[("filename", 16), ("flags", 24)],
+    },
+];
+
+/// Checks a tracefs `format` file against the offsets the probes assume.
+fn check_format(format: &str, fields: &[(&str, u32)]) -> Result<()> {
+    for (field, expected) in fields {
+        let actual = format.lines().find_map(|line| {
+            let mut parts = line.trim().strip_prefix("field:")?.split(';');
+            let decl = parts.next()?;
+            let name = decl.rsplit([' ', '*']).next()?.split('[').next()?;
+            let off = parts.next()?.trim().strip_prefix("offset:")?;
+            (name == *field).then(|| off.parse::<u32>().ok()).flatten()
+        });
+        match actual {
+            Some(off) if off == *expected => {}
+            Some(off) => bail!("field {field} is at offset {off}, expected {expected}"),
+            None => bail!("field {field} not found"),
+        }
+    }
+    Ok(())
+}
+
+fn read_format(p: &Probe) -> Result<String> {
+    let mut last = None;
+    for root in ["/sys/kernel/tracing", "/sys/kernel/debug/tracing"] {
+        match fs::read_to_string(format!("{root}/events/{}/{}/format", p.category, p.name)) {
+            Ok(s) => return Ok(s),
+            Err(e) => last = Some(e),
+        }
+    }
+    Err(last.unwrap()).with_context(|| {
+        format!(
+            "cannot read tracefs for {}:{} (run as root with tracefs mounted)",
+            p.category, p.name
+        )
+    })
+}
+
+/// Inode number of the initial PID namespace (`PROC_PID_INIT_INO`).
+const INIT_PIDNS: u64 = 0xEFFF_FFFC;
+
+#[repr(transparent)]
+#[derive(Clone, Copy, Debug)]
+struct ConfigPod(Config);
+// SAFETY: `Config` is a padding-free `#[repr(C)]` struct of `u32`.
+unsafe impl aya::Pod for ConfigPod {}
+
+/// Resolves struct offsets. Inside a nested PID namespace the probes report
+/// PIDs as that namespace sees them and ignore tasks outside it.
+fn kernel_config(btf: &Btf) -> Result<Config> {
+    use std::os::unix::fs::MetadataExt;
+    let mut cfg = Config {
+        task_real_parent_off: btf.offset_of("task_struct", "real_parent")?,
+        task_tgid_off: btf.offset_of("task_struct", "tgid")?,
+        ..Config::default()
+    };
+    let inum = fs::metadata("/proc/self/ns/pid")
+        .context("stat /proc/self/ns/pid")?
+        .ino();
+    if inum != INIT_PIDNS {
+        cfg.pidns_inum = inum as u32;
+        cfg.task_group_leader_off = btf.offset_of("task_struct", "group_leader")?;
+        cfg.task_thread_pid_off = btf.offset_of("task_struct", "thread_pid")?;
+        cfg.pid_level_off = btf.offset_of("pid", "level")?;
+        cfg.pid_numbers_off = btf.offset_of("pid", "numbers")?;
+        cfg.upid_size = btf.size_of("upid")?;
+        cfg.upid_nr_off = btf.offset_of("upid", "nr")?;
+        cfg.upid_ns_off = btf.offset_of("upid", "ns")?;
+        cfg.pidns_inum_off =
+            btf.offset_of("pid_namespace", "ns")? + btf.offset_of("ns_common", "inum")?;
+    }
+    Ok(cfg)
+}
+
+/// Attached probes. Dropping this detaches them.
+pub struct Probes {
+    ring: AsyncFd<RingBuf<MapData>>,
+    dropped: PerCpuArray<MapData, u64>,
+    _ebpf: Ebpf,
+}
+
+impl Probes {
+    pub fn attach(object: Option<&Path>, filter: &PathFilter) -> Result<Self> {
+        let loaded;
+        let bytes = match object {
+            Some(path) => {
+                loaded = fs::read(path).with_context(|| format!("read {}", path.display()))?;
+                loaded.as_slice()
+            }
+            None => EMBEDDED,
+        };
+        ensure!(
+            !bytes.is_empty(),
+            "this binary has no embedded eBPF object; build with `cargo xtask build` or pass --ebpf-object"
+        );
+        for p in PROBES.iter().filter(|p| p.enabled()) {
+            check_format(&read_format(p)?, p.fields)
+                .with_context(|| format!("unsupported layout of {}:{}", p.category, p.name))?;
+        }
+
+        let raw_btf = fs::read("/sys/kernel/btf/vmlinux").context("kernel BTF is required")?;
+        let btf = Btf::parse(&raw_btf)?;
+        let config = ConfigPod(kernel_config(&btf)?);
+        tracing::debug!(?config, "kernel config");
+
+        let mut ebpf = Ebpf::load(bytes).context("load eBPF object")?;
+        let mut map: Array<_, ConfigPod> =
+            Array::try_from(ebpf.map_mut(MAP_CONFIG).context("missing CONFIG map")?)?;
+        map.set(0, &config, 0)?;
+
+        let mut prefixes: LpmTrie<_, [u8; PREFIX_LEN], u32> =
+            LpmTrie::try_from(ebpf.map_mut(MAP_PREFIXES).context("missing PREFIXES map")?)?;
+        for (i, e) in filter.entries().iter().enumerate() {
+            prefixes
+                .insert(&Key::new(e.prefix_bits, e.data), &(i as u32), 0)
+                .with_context(|| format!("install prefix {}", e.prefix))?;
+        }
+
+        let ring = RingBuf::try_from(ebpf.take_map(MAP_EVENTS).context("missing EVENTS map")?)?;
+        let dropped =
+            PerCpuArray::try_from(ebpf.take_map(MAP_DROPPED).context("missing DROPPED map")?)?;
+
+        for p in PROBES.iter().filter(|p| p.enabled()) {
+            let prog: &mut TracePoint = ebpf
+                .program_mut(p.program)
+                .with_context(|| format!("missing program {}", p.program))?
+                .try_into()?;
+            prog.load().with_context(|| format!("load {}", p.program))?;
+            prog.attach(p.category, p.name)
+                .with_context(|| format!("attach {}:{}", p.category, p.name))?;
+            tracing::info!(probe = %format!("{}:{}", p.category, p.name), "attached");
+        }
+
+        if config.0.pidns_inum != 0 {
+            // Any openat from this process lets the probes learn our namespace level.
+            let _ = fs::File::open("/proc/self/status");
+        }
+
+        Ok(Self {
+            // SAFETY: `RingBuf` owns its map fd and keeps it open until dropped.
+            ring: unsafe { AsyncFd::register_with_interest(ring, Interest::READABLE)? },
+            dropped,
+            _ebpf: ebpf,
+        })
+    }
+
+    /// Waits for records and hands each available one to `f`.
+    pub async fn next_batch(&mut self, mut f: impl FnMut(&[u8])) -> Result<()> {
+        loop {
+            let mut guard = self.ring.readable_mut().await?;
+            let mut seen = false;
+            // Bound the batch so a flood cannot starve shutdown handling.
+            for _ in 0..4096 {
+                let Some(item) = guard.get_inner_mut().next() else {
+                    guard.clear_ready();
+                    break;
+                };
+                f(&item);
+                seen = true;
+            }
+            if seen {
+                return Ok(());
+            }
+        }
+    }
+
+    pub fn dropped(&self) -> Result<u64> {
+        Ok(self.dropped.get(&0, 0)?.iter().sum())
+    }
+}
+
+/// Unix nanoseconds at the zero point of `CLOCK_MONOTONIC`.
+pub fn epoch_offset_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: `ts` is a valid out pointer.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+    let mono = ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos() as u64);
+    now.saturating_sub(mono)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_tracefs_layout() {
+        let fmt = "\tfield:__data_loc char[] filename;\toffset:8;\tsize:4;\tsigned:0;\n\tfield:__u8 daddr_v6[16];\toffset:56;\tsize:16;\tsigned:0;\n\tfield:const char *path;\toffset:24;\tsize:8;\tsigned:0;";
+        check_format(fmt, &[("filename", 8), ("daddr_v6", 56), ("path", 24)]).unwrap();
+        assert!(check_format(fmt, &[("filename", 12)]).is_err());
+        assert!(check_format(fmt, &[("missing", 8)]).is_err());
+    }
+}

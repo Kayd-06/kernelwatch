@@ -1,0 +1,11 @@
+//! Userspace half of kernelwatch: decodes kernel events, attributes them to
+//! containers and pods, and writes NDJSON.
+
+pub mod btf;
+pub mod cgroup;
+pub mod event;
+pub mod filter;
+pub mod kube;
+pub mod pipeline;
+pub mod probe;
+pub mod replay;

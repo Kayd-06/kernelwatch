@@ -1,0 +1,231 @@
+//! Tests against the real kernel. They need root and an embedded eBPF object:
+//! `cargo xtask test-ebpf`.
+
+use kernelwatch::{
+    cgroup::CgroupIndex,
+    event::{EventBody, RawEvent},
+    filter::PathFilter,
+    probe::Probes,
+};
+use std::{
+    ffi::CString,
+    fs,
+    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
+    os::unix::fs::MetadataExt,
+    process::Command,
+    time::Duration,
+};
+
+fn own_cgroup() -> (u64, String) {
+    let content = fs::read_to_string("/proc/self/cgroup").unwrap();
+    let path = content
+        .lines()
+        .find_map(|l| l.strip_prefix("0::"))
+        .expect("cgroup v2")
+        .to_owned();
+    let ino = fs::metadata(format!("/sys/fs/cgroup{path}")).unwrap().ino();
+    (ino, path)
+}
+
+/// Calls `openat` directly; libc may otherwise pick another syscall.
+fn openat(path: &str) {
+    let c = CString::new(path).unwrap();
+    // SAFETY: `c` is a valid C string and any returned fd is closed.
+    unsafe {
+        let fd = libc::syscall(libc::SYS_openat, libc::AT_FDCWD, c.as_ptr(), libc::O_RDONLY);
+        if fd >= 0 {
+            libc::close(fd as i32);
+        }
+    }
+}
+
+fn connect(bind: &str) -> SocketAddr {
+    let listener = TcpListener::bind(bind).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _stream = TcpStream::connect(addr).unwrap();
+    addr
+}
+
+async fn collect_until(probes: &mut Probes, done: impl Fn(&[RawEvent]) -> bool) -> Vec<RawEvent> {
+    let mut seen = Vec::new();
+    let res = tokio::time::timeout(Duration::from_secs(10), async {
+        while !done(&seen) {
+            probes
+                .next_batch(|r| seen.push(RawEvent::decode(r).expect("valid record")))
+                .await
+                .unwrap();
+        }
+    })
+    .await;
+    assert!(res.is_ok(), "timed out; saw {} events", seen.len());
+    seen
+}
+
+fn is_connect(e: &RawEvent, addr: SocketAddr) -> bool {
+    matches!(e.body, EventBody::Connect { dst_ip, dst_port, .. } if dst_ip == addr.ip() && dst_port == addr.port())
+}
+
+fn opened(e: &RawEvent) -> Option<&str> {
+    match &e.body {
+        EventBody::Open { filename, .. } => Some(filename),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs root; run with cargo xtask test-ebpf"]
+async fn probes_capture_exec_connect_and_open() {
+    let me = std::process::id();
+    let dir = format!("/tmp/kernelwatch-test-{me}/");
+    fs::create_dir_all(&dir).unwrap();
+    // A full-length prefix checks the edge of the in-kernel lookup key.
+    let long = format!("{dir}{}", "p".repeat(64 - dir.len()));
+    let filter = PathFilter::new([format!("{dir}secret"), long.clone()]).unwrap();
+    let mut probes = Probes::attach(None, &filter).unwrap();
+
+    let mut child = Command::new("/bin/true").spawn().unwrap();
+    let child_pid = child.id();
+    child.wait().unwrap();
+    let v4 = connect("127.0.0.1:0");
+    let v6 = connect("[::1]:0");
+    assert!(matches!(v6.ip(), IpAddr::V6(_)));
+    let ignored = format!("{dir}public");
+    let watched = format!("{dir}secret.txt");
+    let long_path = format!("{long}-tail");
+    openat(&ignored);
+    openat(&watched);
+    openat(&long_path);
+    #[cfg(target_arch = "x86_64")]
+    {
+        let c = CString::new(format!("{dir}secret-legacy")).unwrap();
+        // SAFETY: `c` is a valid C string; the path does not exist.
+        unsafe { libc::syscall(libc::SYS_open, c.as_ptr(), libc::O_RDONLY) };
+    }
+
+    let is_exec = |e: &RawEvent| e.pid == child_pid && matches!(e.body, EventBody::Exec { .. });
+    let seen = collect_until(&mut probes, |s| {
+        s.iter().any(is_exec)
+            && s.iter().any(|e| is_connect(e, v4))
+            && s.iter().any(|e| is_connect(e, v6))
+            && s.iter().any(|e| opened(e) == Some(&watched))
+            && s.iter().any(|e| opened(e) == Some(&long_path))
+    })
+    .await;
+    #[cfg(target_arch = "x86_64")]
+    {
+        let legacy = format!("{dir}secret-legacy");
+        let more = if seen.iter().any(|e| opened(e) == Some(&legacy)) {
+            Vec::new()
+        } else {
+            collect_until(&mut probes, |s| {
+                s.iter().any(|e| opened(e) == Some(&legacy))
+            })
+            .await
+        };
+        let e = seen
+            .iter()
+            .chain(&more)
+            .find(|e| opened(e) == Some(&legacy))
+            .unwrap();
+        assert!(matches!(
+            e.body,
+            EventBody::Open {
+                dfd: libc::AT_FDCWD,
+                flags: 0,
+                ..
+            }
+        ));
+    }
+    fs::remove_dir_all(&dir).unwrap();
+
+    let (cg, cg_path) = own_cgroup();
+    let exec = seen.iter().find(|e| is_exec(e)).unwrap();
+    assert_eq!(
+        exec.body,
+        EventBody::Exec {
+            filename: "/bin/true".into()
+        }
+    );
+    assert_eq!(
+        (exec.ppid, exec.comm.as_str(), exec.cgroup_id),
+        (me, "true", cg)
+    );
+    // SAFETY: getuid cannot fail.
+    assert_eq!(exec.uid, unsafe { libc::getuid() });
+
+    for addr in [v4, v6] {
+        let e = seen.iter().find(|e| is_connect(e, addr)).unwrap();
+        assert_eq!((e.pid, e.cgroup_id), (me, cg));
+        assert_eq!(e.ppid, std::os::unix::process::parent_id());
+    }
+
+    let open = seen.iter().find(|e| opened(e) == Some(&watched)).unwrap();
+    assert_eq!(open.pid, me);
+    assert!(matches!(
+        open.body,
+        EventBody::Open {
+            dfd: libc::AT_FDCWD,
+            flags: 0,
+            ..
+        }
+    ));
+    // The kernel filter must have dropped everything else, including `ignored`.
+    for path in seen.iter().filter_map(opened) {
+        assert!(filter.matches(path).is_some(), "unfiltered open: {path}");
+    }
+
+    let mut index = CgroupIndex::live("/sys/fs/cgroup").unwrap();
+    assert_eq!(
+        index.resolve(exec.cgroup_id, exec.pid),
+        Some(cg_path.as_str())
+    );
+    assert_eq!(probes.dropped().unwrap(), 0);
+    for e in seen.iter().filter(|e| e.pid == me || e.pid == child_pid) {
+        println!("{}", serde_json::to_string(e).unwrap());
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs root; run with cargo xtask test-ebpf"]
+async fn agent_streams_enriched_ndjson() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    let mut agent = Command::new(env!("CARGO_BIN_EXE_kernelwatch"))
+        .args(["--kube", "off", "--watch-path", "/tmp/kernelwatch-cli"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut logs = BufReader::new(agent.stderr.take().unwrap()).lines();
+    let mut startup = Vec::new();
+    for l in logs.by_ref() {
+        let l = l.unwrap();
+        let ready = l.contains("kernelwatch running");
+        startup.push(l);
+        if ready {
+            break;
+        }
+    }
+    assert!(
+        startup.iter().any(|l| l.contains("kernelwatch running")),
+        "agent exited before attaching: {startup:?}"
+    );
+    openat("/tmp/kernelwatch-cli/file");
+    let mut lines = BufReader::new(agent.stdout.take().unwrap()).lines();
+    let event: serde_json::Value = lines
+        .by_ref()
+        .map(|l| serde_json::from_str::<serde_json::Value>(&l.unwrap()).unwrap())
+        .find(|v| v["type"] == "open")
+        .expect("open event on stdout");
+    // SAFETY: plain signal delivery to our own child.
+    unsafe { libc::kill(agent.id() as i32, libc::SIGTERM) };
+    drop(lines);
+    let rest: Vec<String> = logs.map_while(Result::ok).collect();
+    let status = agent.wait().unwrap();
+    println!("{event}");
+    assert_eq!(event["filename"], "/tmp/kernelwatch-cli/file");
+    assert_eq!(event["process"]["pid"], std::process::id());
+    assert_eq!(event["workload"]["cgroup_path"], own_cgroup().1);
+    assert!(status.success(), "{rest:?}");
+}

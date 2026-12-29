@@ -1,0 +1,10 @@
+[package]
+name = "kernelwatch-common"
+description = "Event and map layouts shared by the kernelwatch eBPF probes and agent"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+# Linked into the eBPF object, which needs a GPL-compatible license for tracing helpers.
+license = "Apache-2.0 OR GPL-2.0-only"
