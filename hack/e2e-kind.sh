@@ -100,4 +100,14 @@ kc get --raw "/api/v1/namespaces/$NS/pods/$pod:9090/proxy/metrics" >"$work/metri
 grep -E '^kernelwatch_(events|alerts_total.* [1-9]|rules_loaded|pods_tracked|build_info|event_latency_seconds_(sum|count))' "$work/metrics"
 grep -q '^kernelwatch_alerts_total{rule_id="service-account-token-read",severity="high"} [1-9]' "$work/metrics"
 grep -q '^kernelwatch_rules_loaded 13$' "$work/metrics"
+
+# The dashboard listens on loopback only, so it is reachable by port-forward.
+if kc get --raw "/api/v1/namespaces/$NS/pods/$pod:9091/proxy/api/stats" >/dev/null 2>&1; then
+  echo "dashboard is exposed on the pod IP" >&2; exit 1
+fi
+kc -n "$NS" port-forward "pod/$pod" 19091:9091 >/dev/null 2>&1 &
+pf=$!
+for _ in $(seq 1 20); do curl -sf localhost:19091/api/alerts >"$work/api" && break; sleep 0.5; done
+kill "$pf" || true
+grep -q '"rule_id":"service-account-token-read"' "$work/api"
 log "e2e passed"

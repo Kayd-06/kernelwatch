@@ -2,7 +2,7 @@
 
 kernelwatch is an eBPF runtime security agent for Kubernetes, written in Rust with [Aya](https://github.com/aya-rs/aya) and [kube-rs](https://github.com/kube-rs/kube). It works in the same space as Falco and Tetragon: probes in the kernel observe what processes do, and a userspace agent ties each event to the pod and container it came from.
 
-It traces process execution, outbound TCP connections and opens of sensitive files, checks them against YAML detection rules, and writes events and alerts as newline-delimited JSON. Alerts can also go to a webhook.
+It traces process execution, outbound TCP connections and opens of sensitive files, checks them against YAML detection rules, and writes events and alerts as newline-delimited JSON. Alerts can also go to a webhook. A built-in web dashboard and a terminal UI show activity as it happens.
 
 ## Architecture
 
@@ -159,6 +159,8 @@ sudo KUBECONFIG=$HOME/.kube/config ./target/release/kernelwatch \
 | `--alert-webhook URL` | POST alerts to a webhook |
 | `--webhook-format json\|slack` | Webhook payload format |
 | `--metrics-addr ADDR` | Metrics and health endpoint. Default `:9090`, empty disables |
+| `--ui-addr ADDR` | Dashboard and API. Default `127.0.0.1:9091` in live mode, off in replay, empty disables |
+| `--replay-speed FACTOR` | Pace a dashboard replay relative to recorded time. Default `0`, instant |
 | `--replay FILE` | Run a recording through the pipeline without touching the kernel |
 
 Logs go to stderr and respect `RUST_LOG`. The watcher needs `list` and `watch` on pods.
@@ -352,6 +354,58 @@ In live mode the agent serves `/metrics` and `/healthz` on `--metrics-addr` (def
 
 There are no pod or process labels, so the number of series depends only on the rule set. With `--containers-only`, `events_total` counts only container events. The optional PrometheusRule alerts on dropped events, webhook failures, a full webhook queue and rejected rule reloads.
 
+## Dashboard and terminal UI
+
+### Web dashboard
+
+The agent embeds a read-only dashboard on its own listener, separate from `/metrics`. In live mode open `http://127.0.0.1:9091`. To try it without root:
+
+```sh
+cargo run -p kernelwatch -- --replay examples/replay/incident.ndjson --ui-addr 127.0.0.1:9091 --replay-speed 4
+```
+
+A replay with `--ui-addr` keeps serving until you stop it. `examples/replay/incident.ndjson` is a synthetic minute of activity on one node.
+
+- **Channels** show event and alert totals with 60-second traces, plus pods, rules and dropped events.
+- **Topology** is a 3D view of workloads above the kernel, with processes rising from them and outbound connections arcing to their destinations. Drag to orbit and click a workload to isolate it.
+- **Alerts** is a timeline with severity and MITRE ATT&CK chips. Select an alert to read and copy its JSON.
+- **Event stream** filters by type, namespace, pod, rule and text.
+- **Rules** lists hit counts. Select one to filter the stream.
+
+Press `?` for keyboard shortcuts. `space` holds the feed, `/` searches, `j` and `k` move through alerts.
+
+| Endpoint | Returns |
+| --- | --- |
+| `GET /api/events` | The last 500 events, each with the rules it triggered |
+| `GET /api/alerts` | The last 200 alerts |
+| `GET /api/stats` | Counts per type and rule, drops, rules loaded, pods tracked, 60 s of history |
+| `GET /api/stream` | Server-sent events named `kernel`, `alert` and `stats` |
+
+The dashboard receives at most 100 events per second. Events that raise an alert are always included, and the totals count everything. Up to 16 clients can stream at once. The dashboard sees all events even with `--output alerts`.
+
+### Terminal UI
+
+```sh
+kernelwatch tui                                   # connect to 127.0.0.1:9091
+kernelwatch tui --connect 127.0.0.1:19091
+kernelwatch tui --replay examples/replay/incident.ndjson
+kernelwatch tui --replay examples/replay/incident.ndjson --snapshot 120x32
+```
+
+It shows alerts, per-type event rates, the busiest workloads and rule hits. `j`/`k` move, `enter` opens details, `/` filters, `p` pauses and `q` quits. `--snapshot` prints one frame as text.
+
+### Access and safety
+
+The dashboard has no authentication and exposes process names, paths and destinations. It binds to loopback by default, including inside each pod in the Helm chart, where you reach one node's agent with port-forwarding:
+
+```sh
+kubectl -n kernelwatch port-forward daemonset/kernelwatch 9091
+```
+
+Set `dashboard.enabled=false` to turn it off. Anyone allowed to port-forward to the pod can read it. Binding to another address logs a warning.
+
+Process names and paths are chosen by the processes being watched. The page inserts them only as text, the API escapes HTML characters in JSON, and the terminal UI strips control characters. Responses carry a strict Content Security Policy with Trusted Types, accept only `GET`, and on loopback reject foreign `Host` headers to block DNS rebinding. Nothing is loaded from outside the binary.
+
 ## Limitations
 
 - `open` events record the attempt, with the path exactly as the caller passed it. Relative paths, symlinks and `..` segments are not resolved, and `openat2` is not traced. Treat the prefix filter as a volume control, not a security boundary.
@@ -367,6 +421,7 @@ cargo test                 # unit and replay tests, no root needed
 cargo xtask test-ebpf      # loads the real probes with sudo
 cargo xtask test-ebpf --pidns
 hack/check-chart.sh        # helm lint and render checks
+node hack/ui-test.mjs target/debug/kernelwatch   # browser test, needs Node 22+ and Chrome
 ```
 
 The kernel tests are `#[ignore]` by default. CI runs them on every pull request.
@@ -397,7 +452,6 @@ docker buildx imagetools inspect ghcr.io/kayd-06/kernelwatch:0.1.0 --format '{{ 
 ## Roadmap
 
 - More probes: command-line arguments, privilege changes and `ptrace`
-- An interactive web dashboard and a terminal UI
 - Overhead benchmarks and a one-command `kind` attack demo
 
 ## License

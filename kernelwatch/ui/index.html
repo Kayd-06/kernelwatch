@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>kernelwatch</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/app.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+<header class="bar" id="bar">
+  <div class="brand">
+    <svg viewBox="0 0 32 20" aria-hidden="true"><path d="M1 12h7l3-10 5 17 3-7h12"/></svg>
+    <span class="word">kernel<b>watch</b></span>
+  </div>
+  <div class="ident"><span id="link" class="link" data-state="wait">connecting</span><span id="node"></span></div>
+  <nav aria-label="Sections">
+    <a href="#scope"><kbd>1</kbd>Scope</a><a href="#alerts"><kbd>2</kbd>Alerts</a><a href="#stream"><kbd>3</kbd>Stream</a><a href="#rules"><kbd>4</kbd>Rules</a>
+  </nav>
+  <div class="actions">
+    <button id="pause" type="button" aria-pressed="false" title="Pause or resume (Space)"><span id="pause-label">Hold</span></button>
+    <button id="help-open" type="button" aria-label="Keyboard shortcuts">?</button>
+  </div>
+</header>
+
+<section class="channels" aria-label="Live statistics">
+  <div class="ch" data-ch="0"><div class="ch-top"><span>CH1 exec</span><span class="rate"></span></div><output>0</output><canvas aria-hidden="true"></canvas></div>
+  <div class="ch" data-ch="1"><div class="ch-top"><span>CH2 open</span><span class="rate"></span></div><output>0</output><canvas aria-hidden="true"></canvas></div>
+  <div class="ch" data-ch="2"><div class="ch-top"><span>CH3 connect</span><span class="rate"></span></div><output>0</output><canvas aria-hidden="true"></canvas></div>
+  <div class="ch" data-ch="3"><div class="ch-top"><span>TRIG alerts</span><span class="rate"></span></div><output>0</output><canvas aria-hidden="true"></canvas></div>
+  <dl class="readout">
+    <div><dt>pods</dt><dd id="s-pods">0</dd></div>
+    <div><dt>rules</dt><dd id="s-rules">0</dd></div>
+    <div><dt>dropped</dt><dd id="s-dropped">0</dd></div>
+    <div><dt>sampled out</dt><dd id="s-sampled">0</dd></div>
+  </dl>
+</section>
+
+<main>
+  <div class="deck">
+    <section id="scope" class="scope" aria-labelledby="scope-h">
+      <canvas id="topo" role="img" aria-label="Three-dimensional map of workloads, processes and outbound connections. The same data is listed in the event stream."></canvas>
+      <div class="scope-head">
+        <h1 id="scope-h"><i>01</i>Node topology</h1>
+        <p id="scope-sub">waiting for events</p>
+      </div>
+      <ul class="legend">
+        <li><span class="sw sw-pod"></span>workload</li>
+        <li><span class="sw sw-proc"></span>process</li>
+        <li><span class="sw sw-conn"></span>connection</li>
+        <li><span class="sw sw-hit"></span>alert</li>
+      </ul>
+      <div class="cam" role="group" aria-label="Camera">
+        <button type="button" data-cam="left" aria-label="Rotate left">&#8634;</button>
+        <button type="button" data-cam="right" aria-label="Rotate right">&#8635;</button>
+        <button type="button" data-cam="in" aria-label="Zoom in">+</button>
+        <button type="button" data-cam="out" aria-label="Zoom out">&minus;</button>
+        <button type="button" data-cam="reset">reset</button>
+      </div>
+      <p class="hint">drag to orbit &middot; click a workload to isolate</p>
+      <div id="probe" class="probe" hidden></div>
+    </section>
+
+    <section id="alerts" class="alerts" aria-labelledby="alerts-h">
+      <div class="sec-head">
+        <h2 id="alerts-h"><i>02</i>Alerts</h2>
+        <div class="seg" id="sev" role="group" aria-label="Minimum severity">
+          <button type="button" data-sev="0" aria-pressed="true">all</button>
+          <button type="button" data-sev="2" aria-pressed="false">high+</button>
+          <button type="button" data-sev="3" aria-pressed="false">crit</button>
+        </div>
+      </div>
+      <ol id="alert-list" class="timeline"></ol>
+      <p id="alert-empty" class="empty">No alerts. The trace is clean.</p>
+    </section>
+  </div>
+
+  <section id="stream" class="sheet" aria-labelledby="stream-h">
+    <div class="sec-head">
+      <h2 id="stream-h"><i>03</i>Event stream</h2>
+      <span id="stream-count" class="meta"></span>
+    </div>
+    <form class="filters" id="filters" autocomplete="off">
+      <div class="seg" id="types" role="group" aria-label="Event type">
+        <button type="button" data-type="" aria-pressed="true">all</button>
+        <button type="button" data-type="exec" aria-pressed="false">exec</button>
+        <button type="button" data-type="open" aria-pressed="false">open</button>
+        <button type="button" data-type="connect" aria-pressed="false">connect</button>
+      </div>
+      <label><span>ns</span><select id="f-ns"><option value="">any</option></select></label>
+      <label><span>pod</span><select id="f-pod"><option value="">any</option></select></label>
+      <label><span>rule</span><select id="f-rule"><option value="">any</option><option value="*">triggered</option></select></label>
+      <label class="grow"><span>/</span><input id="f-text" type="search" placeholder="process, path or address" aria-label="Search events"></label>
+      <button type="button" id="f-clear">clear</button>
+    </form>
+    <div class="table-wrap stream-wrap">
+      <table class="events">
+        <thead><tr><th>time (utc)</th><th>type</th><th>process</th><th>target</th><th class="c-pod">workload</th><th class="c-rule">rule</th></tr></thead>
+        <tbody id="event-rows"></tbody>
+      </table>
+      <p id="event-empty" class="empty">No events match.</p>
+    </div>
+  </section>
+
+  <section id="rules" class="sheet" aria-labelledby="rules-h">
+    <div class="sec-head">
+      <h2 id="rules-h"><i>04</i>Detection rules</h2>
+      <span class="meta">select a rule to filter the stream</span>
+    </div>
+    <div class="table-wrap">
+      <table class="rules">
+        <thead><tr><th>severity</th><th>rule</th><th class="c-type">type</th><th class="c-mitre">att&amp;ck</th><th class="num">hits</th></tr></thead>
+        <tbody id="rule-rows"></tbody>
+      </table>
+    </div>
+  </section>
+</main>
+<footer><span id="version">kernelwatch</span><span>read-only view of one agent</span></footer>
+
+<dialog id="detail" class="drawer" aria-labelledby="d-title">
+  <div class="d-head">
+    <div><p id="d-kicker" class="kicker"></p><h2 id="d-title"></h2></div>
+    <button type="button" id="d-close" aria-label="Close details">esc</button>
+  </div>
+  <p id="d-desc"></p>
+  <div id="d-chips" class="chips"></div>
+  <dl id="d-fields" class="fields"></dl>
+  <div class="d-tools">
+    <span>raw json</span>
+    <button type="button" id="d-isolate">isolate workload</button>
+    <button type="button" id="d-copy">copy json</button>
+  </div>
+  <pre id="d-json" tabindex="0"></pre>
+</dialog>
+
+<dialog id="help" class="help" aria-labelledby="help-h">
+  <h2 id="help-h">Keyboard</h2>
+  <dl>
+    <dt><kbd>space</kbd></dt><dd>hold or resume the feed</dd>
+    <dt><kbd>1</kbd>–<kbd>4</kbd></dt><dd>jump to a section</dd>
+    <dt><kbd>j</kbd> <kbd>k</kbd></dt><dd>move through alerts</dd>
+    <dt><kbd>enter</kbd></dt><dd>open the focused item</dd>
+    <dt><kbd>/</kbd></dt><dd>search events</dd>
+    <dt><kbd>t</kbd></dt><dd>cycle event type</dd>
+    <dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>rotate the topology</dd>
+    <dt><kbd>+</kbd> <kbd>-</kbd> <kbd>0</kbd></dt><dd>zoom and reset</dd>
+    <dt><kbd>c</kbd></dt><dd>copy json in details</dd>
+    <dt><kbd>x</kbd></dt><dd>clear filters</dd>
+    <dt><kbd>esc</kbd></dt><dd>close</dd>
+  </dl>
+  <button type="button" id="help-close">close</button>
+</dialog>
+<div id="toast" class="toast" role="status"></div>
+<noscript>The dashboard needs JavaScript. The same data is at /api/stats, /api/events and /api/alerts.</noscript>
+</body>
+</html>

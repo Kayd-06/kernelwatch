@@ -120,6 +120,14 @@ impl Metrics {
         self.latency_sum_ns.fetch_add(ns, Relaxed);
     }
 
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Relaxed)
+    }
+
+    pub fn pods_tracked(&self) -> u64 {
+        self.pods.len() as u64
+    }
+
     pub fn render(&self) -> String {
         let mut o = String::with_capacity(4096);
         let head = |o: &mut String, name: &str, ty: &str, help: &str| {

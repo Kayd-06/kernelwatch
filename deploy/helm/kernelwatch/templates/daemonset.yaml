@@ -40,6 +40,11 @@ spec:
             - --kube=on
             - --cgroup-root=/host/sys/fs/cgroup
             - --metrics-addr=:{{ .Values.metrics.port }}
+            {{- if .Values.dashboard.enabled }}
+            - --ui-addr={{ .Values.dashboard.bindAddress }}:{{ .Values.dashboard.port }}
+            {{- else }}
+            - --ui-addr=
+            {{- end }}
             - --output={{ .Values.agent.output }}
             {{- if .Values.agent.containersOnly }}
             - --containers-only
