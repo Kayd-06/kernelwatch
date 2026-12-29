@@ -15,6 +15,31 @@ pub const RING_BUF_BYTES: u32 = 4 * 1024 * 1024;
 pub const KIND_EXEC: u32 = 1;
 pub const KIND_CONNECT: u32 = 2;
 pub const KIND_OPEN: u32 = 3;
+pub const KIND_CRED: u32 = 4;
+pub const KIND_PTRACE: u32 = 5;
+pub const KIND_MODULE: u32 = 6;
+pub const KIND_MEMFD: u32 = 7;
+
+/// Most command-line bytes captured per exec, including separators.
+pub const ARGS_LEN: usize = 1024;
+/// Most command-line arguments kept per exec.
+pub const MAX_ARGS: usize = 16;
+pub const NAME_LEN: usize = 64;
+
+/// `ExecEvent::exe_flags`: the executed file has no directory link.
+pub const EXE_UNLINKED: u32 = 1;
+
+/// Which call changed credentials, in `CredEvent::call`.
+pub const CRED_CALLS: [&str; 8] = [
+    "execve",
+    "setuid",
+    "setgid",
+    "setreuid",
+    "setregid",
+    "setresuid",
+    "setresgid",
+    "capset",
+];
 
 pub const AF_INET: u16 = 2;
 pub const AF_INET6: u16 = 10;
@@ -41,6 +66,20 @@ pub struct Config {
     pub upid_nr_off: u32,
     pub upid_ns_off: u32,
     pub pidns_inum_off: u32,
+    pub task_mm_off: u32,
+    pub task_cred_off: u32,
+    pub mm_arg_start_off: u32,
+    pub mm_arg_end_off: u32,
+    pub mm_exe_file_off: u32,
+    pub file_dentry_off: u32,
+    pub file_inode_off: u32,
+    pub dentry_name_off: u32,
+    pub inode_nlink_off: u32,
+    pub cred_uid_off: u32,
+    pub cred_gid_off: u32,
+    pub cred_euid_off: u32,
+    pub cred_egid_off: u32,
+    pub cred_cap_eff_off: u32,
     pub _pad: u32,
 }
 
@@ -62,12 +101,84 @@ pub struct EventHeader {
     pub comm: [u8; COMM_LEN],
 }
 
-/// A successful `execve`. Size: 312 bytes.
+/// A successful `execve`. Size: 1416 bytes.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ExecEvent {
     pub header: EventHeader,
     pub filename: [u8; PATH_LEN],
+    /// Valid bytes in `args`.
+    pub args_len: u32,
+    /// Nonzero when the argument block was longer than `ARGS_LEN`.
+    pub args_truncated: u32,
+    pub exe_flags: u32,
+    pub _pad: u32,
+    /// Name of the executed file when it is unlinked, e.g. `memfd:payload`.
+    pub exe_name: [u8; NAME_LEN],
+    /// NUL-separated arguments as laid out on the new stack.
+    pub args: [u8; ARGS_LEN],
+}
+
+/// Snapshot of a task's credentials. Size: 24 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Creds {
+    pub uid: u32,
+    pub euid: u32,
+    pub gid: u32,
+    pub egid: u32,
+    /// Effective capability set.
+    pub caps: u64,
+}
+
+/// Credentials changed by a syscall or by exec. Size: 112 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CredEvent {
+    pub header: EventHeader,
+    pub old: Creds,
+    pub new: Creds,
+    /// Index into `CRED_CALLS`.
+    pub call: u32,
+    pub _pad: u32,
+}
+
+/// A `ptrace` attach attempt. Size: 88 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PtraceEvent {
+    pub header: EventHeader,
+    pub request: u32,
+    /// Target pid. The kernel reports it in the caller's namespace.
+    pub target_pid: u32,
+    /// How many PID namespace levels the caller is below the agent.
+    pub ns_depth: u32,
+    /// Syscall result: 0 or a negative errno.
+    pub ret: i32,
+    /// Filled in by userspace.
+    pub target_comm: [u8; COMM_LEN],
+}
+
+/// A kernel module load or failed attempt. Size: 128 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ModuleEvent {
+    pub header: EventHeader,
+    /// 0 when loaded, otherwise a negative errno.
+    pub ret: i32,
+    pub taints: u32,
+    pub name: [u8; NAME_LEN],
+}
+
+/// A `memfd_create` call. Size: 128 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemfdEvent {
+    pub header: EventHeader,
+    pub flags: u32,
+    /// The new fd or a negative errno.
+    pub fd: i32,
+    pub name: [u8; NAME_LEN],
 }
 
 /// An outbound TCP connection attempt. Size: 80 bytes.
@@ -93,9 +204,13 @@ pub struct OpenEvent {
     pub filename: [u8; PATH_LEN],
 }
 
-const _: () = assert!(size_of::<Config>() == 48);
+const _: () = assert!(size_of::<Config>() == 104);
+const _: () = assert!(size_of::<CredEvent>() == 112);
+const _: () = assert!(size_of::<PtraceEvent>() == 88);
+const _: () = assert!(size_of::<ModuleEvent>() == 128);
+const _: () = assert!(size_of::<MemfdEvent>() == 128);
 const _: () = assert!(size_of::<EventHeader>() == 56);
-const _: () = assert!(size_of::<ExecEvent>() == 312);
+const _: () = assert!(size_of::<ExecEvent>() == 1416);
 const _: () = assert!(size_of::<ConnectEvent>() == 80);
 const _: () = assert!(size_of::<OpenEvent>() == 320);
 
@@ -105,6 +220,10 @@ pub const fn event_size(kind: u32) -> Option<usize> {
         KIND_EXEC => Some(size_of::<ExecEvent>()),
         KIND_CONNECT => Some(size_of::<ConnectEvent>()),
         KIND_OPEN => Some(size_of::<OpenEvent>()),
+        KIND_CRED => Some(size_of::<CredEvent>()),
+        KIND_PTRACE => Some(size_of::<PtraceEvent>()),
+        KIND_MODULE => Some(size_of::<ModuleEvent>()),
+        KIND_MEMFD => Some(size_of::<MemfdEvent>()),
         _ => None,
     }
 }
@@ -153,7 +272,7 @@ mod tests {
 
     #[test]
     fn sizes_by_kind() {
-        assert_eq!(event_size(KIND_EXEC), Some(312));
+        assert_eq!(event_size(KIND_EXEC), Some(1416));
         assert_eq!(event_size(KIND_CONNECT), Some(80));
         assert_eq!(event_size(KIND_OPEN), Some(320));
         assert_eq!(event_size(0), None);

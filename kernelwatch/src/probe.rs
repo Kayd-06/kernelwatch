@@ -30,11 +30,30 @@ struct Probe {
 impl Probe {
     /// `open` does not exist on architectures such as arm64.
     fn enabled(&self) -> bool {
+        if self.program.starts_with("on_module") {
+            // Absent on kernels built without module support.
+            return read_tracefs(self, "id").is_ok();
+        }
         self.program != "on_open" || cfg!(target_arch = "x86_64")
     }
 }
 
-const PROBES: [Probe; 4] = [
+const RET: &[(&str, u32)] = &[("ret", 16)];
+
+const fn sys(
+    program: &'static str,
+    name: &'static str,
+    fields: &'static [(&'static str, u32)],
+) -> Probe {
+    Probe {
+        program,
+        category: "syscalls",
+        name,
+        fields,
+    }
+}
+
+const PROBES: [Probe; 27] = [
     Probe {
         program: "on_exec",
         category: "sched",
@@ -67,6 +86,42 @@ const PROBES: [Probe; 4] = [
         name: "sys_enter_open",
         fields: &[("filename", 16), ("flags", 24)],
     },
+    sys("on_setuid", "sys_enter_setuid", &[]),
+    sys("on_setgid", "sys_enter_setgid", &[]),
+    sys("on_setreuid", "sys_enter_setreuid", &[]),
+    sys("on_setregid", "sys_enter_setregid", &[]),
+    sys("on_setresuid", "sys_enter_setresuid", &[]),
+    sys("on_setresgid", "sys_enter_setresgid", &[]),
+    sys("on_capset", "sys_enter_capset", &[]),
+    sys("on_cred_exit", "sys_exit_setuid", &[]),
+    sys("on_cred_exit", "sys_exit_setgid", &[]),
+    sys("on_cred_exit", "sys_exit_setreuid", &[]),
+    sys("on_cred_exit", "sys_exit_setregid", &[]),
+    sys("on_cred_exit", "sys_exit_setresuid", &[]),
+    sys("on_cred_exit", "sys_exit_setresgid", &[]),
+    sys("on_cred_exit", "sys_exit_capset", &[]),
+    sys("on_execve", "sys_enter_execve", &[]),
+    sys("on_execve", "sys_enter_execveat", &[]),
+    sys(
+        "on_ptrace",
+        "sys_enter_ptrace",
+        &[("request", 16), ("pid", 24)],
+    ),
+    sys("on_ptrace_exit", "sys_exit_ptrace", RET),
+    sys(
+        "on_memfd",
+        "sys_enter_memfd_create",
+        &[("uname", 16), ("flags", 24)],
+    ),
+    sys("on_memfd_exit", "sys_exit_memfd_create", RET),
+    Probe {
+        program: "on_module_load",
+        category: "module",
+        name: "module_load",
+        fields: &[("taints", 8), ("name", 12)],
+    },
+    sys("on_module_exit", "sys_exit_init_module", RET),
+    sys("on_module_exit", "sys_exit_finit_module", RET),
 ];
 
 /// Checks a tracefs `format` file against the offsets the probes assume.
@@ -166,6 +221,26 @@ fn kernel_config(btf: &Btf) -> Result<Config> {
     let mut cfg = Config {
         task_real_parent_off: btf.offset_of("task_struct", "real_parent")?,
         task_tgid_off: btf.offset_of("task_struct", "tgid")?,
+        task_thread_pid_off: btf.offset_of("task_struct", "thread_pid")?,
+        pid_level_off: btf.offset_of("pid", "level")?,
+        task_mm_off: btf.offset_of("task_struct", "mm")?,
+        task_cred_off: btf.offset_of("task_struct", "cred")?,
+        mm_arg_start_off: btf.offset_of("mm_struct", "arg_start")?,
+        mm_arg_end_off: btf.offset_of("mm_struct", "arg_end")?,
+        mm_exe_file_off: btf.offset_of("mm_struct", "exe_file")?,
+        // Renamed in Linux 6.13.
+        file_dentry_off: btf
+            .offset_of("file", "f_path")
+            .or_else(|_| btf.offset_of("file", "__f_path"))?
+            + btf.offset_of("path", "dentry")?,
+        file_inode_off: btf.offset_of("file", "f_inode")?,
+        dentry_name_off: btf.offset_of("dentry", "d_name")? + btf.offset_of("qstr", "name")?,
+        inode_nlink_off: btf.offset_of("inode", "i_nlink")?,
+        cred_uid_off: btf.offset_of("cred", "uid")?,
+        cred_gid_off: btf.offset_of("cred", "gid")?,
+        cred_euid_off: btf.offset_of("cred", "euid")?,
+        cred_egid_off: btf.offset_of("cred", "egid")?,
+        cred_cap_eff_off: btf.offset_of("cred", "cap_effective")?,
         ..Config::default()
     };
     let inum = fs::metadata("/proc/self/ns/pid")
@@ -174,8 +249,6 @@ fn kernel_config(btf: &Btf) -> Result<Config> {
     if inum != INIT_PIDNS {
         cfg.pidns_inum = inum as u32;
         cfg.task_group_leader_off = btf.offset_of("task_struct", "group_leader")?;
-        cfg.task_thread_pid_off = btf.offset_of("task_struct", "thread_pid")?;
-        cfg.pid_level_off = btf.offset_of("pid", "level")?;
         cfg.pid_numbers_off = btf.offset_of("pid", "numbers")?;
         cfg.upid_size = btf.size_of("upid")?;
         cfg.upid_nr_off = btf.offset_of("upid", "nr")?;
@@ -243,12 +316,15 @@ impl Probes {
         let dropped =
             PerCpuArray::try_from(ebpf.take_map(MAP_DROPPED).context("missing DROPPED map")?)?;
 
+        let mut loaded = std::collections::HashSet::new();
         for p in PROBES.iter().filter(|p| p.enabled()) {
             let prog: &mut TracePoint = ebpf
                 .program_mut(p.program)
                 .with_context(|| format!("missing program {}", p.program))?
                 .try_into()?;
-            prog.load().with_context(|| format!("load {}", p.program))?;
+            if loaded.insert(p.program) {
+                prog.load().with_context(|| format!("load {}", p.program))?;
+            }
             prog.attach(p.category, p.name)
                 .with_context(|| format!("attach {}:{}", p.category, p.name))?;
             tracing::info!(probe = %format!("{}:{}", p.category, p.name), "attached");

@@ -103,8 +103,8 @@ rules:
       {field: namespace, equals: kube-system}
 
   - id: shell-outbound-connection
-    description: Shell process opened an outbound TCP connection, a reverse shell indicator
-    severity: critical
+    description: Shell process opened an outbound TCP connection, a possible reverse shell
+    severity: medium
     type: connect
     mitre: [T1059.004, T1071]
     match:
@@ -153,3 +153,102 @@ rules:
       all:
         - {field: scope, in: [pod, container]}
         - {field: filename, prefix: [/tmp/, /var/tmp/, /dev/shm/]}
+
+  - id: reverse-shell
+    description: Command line matches a known reverse shell pattern
+    severity: critical
+    type: exec
+    mitre: [T1059.004, T1071]
+    match:
+      any:
+        - all:
+            - {field: comm, in: [sh, bash, dash, ash, zsh, ksh]}
+            - {args_regex: ['>&?\s*/dev/(tcp|udp)/', '0<&\d+.*\d+<>\s*/dev/(tcp|udp)/', '/dev/(tcp|udp)/.*[<>]&\d', '\b(nc|ncat|netcat)\b[^|;]*\s-(e|c)\s*\S*/?sh\b']}
+        - all:
+            - {field: comm, in: [nc, ncat, netcat, nc.openbsd, nc.traditional]}
+            - {args_regex: ['^-[a-zA-Z]*[ec]$', '^--(exec|sh-exec|lua-exec)(=|$)']}
+        - all:
+            - {field: comm, equals: socat}
+            - {args_regex: '(?i)^(exec|system):'}
+            - {args_regex: '(?i)^(tcp|udp|openssl|ssl)'}
+        - all:
+            - {field: comm, prefix: [python, perl, ruby, php]}
+            - {args_regex: ['dup2\(.*fileno', 'socket.*pty\.spawn', 'STDIN.*STDOUT.*exec', 'TCPSocket.*exec', 'fsockopen.*(exec|proc_open)']}
+
+  - id: download-pipe-to-shell
+    description: Downloaded content piped straight into a shell
+    severity: high
+    type: exec
+    mitre: [T1105, T1059.004]
+    match:
+      all:
+        - {field: scope, in: [pod, container]}
+        - {field: comm, in: [sh, bash, dash, ash, zsh, ksh]}
+        - {args_regex: '\b(curl|wget)\b[^|;&]*\|\s*(sudo\s+)?(/\S*/)?(ba|da|z|k|a)?sh\b'}
+
+  - id: base64-payload-exec
+    description: Base64-decoded content executed by a shell
+    severity: high
+    type: exec
+    mitre: [T1027, T1140, T1059.004]
+    match:
+      all:
+        - {field: comm, in: [sh, bash, dash, ash, zsh, ksh]}
+        - {args_regex: ['\bbase64\s+(-[a-zA-Z]*[dD]|--decode)\b[^;&]*\|\s*(sudo\s+)?(/\S*/)?(ba|da|z|k|a)?sh\b', '\b(eval|(ba)?sh\s+-c)\s+["'']?(\$\(|`)[^)]*base64\s+(-[a-zA-Z]*[dD]|--decode)']}
+
+  - id: container-setuid-root
+    description: Container process changed from a non-root user to root
+    severity: high
+    type: cred
+    mitre: [T1548.001, T1068]
+    match:
+      all:
+        - {field: scope, in: [pod, container]}
+        - {field: to_root, equals: true}
+    except:
+      {field: comm, prefix: [runc, containerd, crio, crun]}
+
+  - id: ptrace-in-container
+    description: Container process tried to attach to another process with ptrace
+    severity: high
+    type: ptrace
+    mitre: [T1055.008]
+    match:
+      all:
+        - {field: scope, in: [pod, container]}
+        - {field: request, in: [attach, seize]}
+
+  - id: kernel-module-load
+    description: Kernel module load from a container or from an unexpected host process
+    severity: high
+    type: module
+    mitre: [T1547.006, T1014]
+    match:
+      any:
+        - {field: scope, in: [pod, container]}
+        - all:
+            - {field: scope, equals: host}
+            - {not: {field: comm, prefix: [modprobe, kmod, systemd, udevd, "(udev", kworker]}}
+
+  - id: fileless-exec
+    description: Program executed from an anonymous memory file or a deleted file
+    severity: critical
+    type: exec
+    mitre: [T1620, T1027.011]
+    match:
+      {field: unlinked_exe, regex: '.*'}
+    except:
+      any:
+        - {field: unlinked_exe, prefix: ['memfd:runc_cloned', runc_cloned]}
+        - {field: comm, prefix: [runc, crun]}
+
+  - id: chmod-setuid
+    description: chmod used to set the setuid or setgid bit inside a container
+    severity: high
+    type: exec
+    mitre: [T1548.001]
+    match:
+      all:
+        - {field: scope, in: [pod, container]}
+        - {field: comm, equals: chmod}
+        - {args_regex: ['^0*[2-7][0-7]{3}$', '(^|,)[ugoa]*[+=][rwxXstugo]*s']}

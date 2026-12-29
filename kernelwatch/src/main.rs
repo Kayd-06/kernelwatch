@@ -542,13 +542,17 @@ async fn live(
             res = probes.next_batch(|r| batch.push(r.to_vec())) => res?,
         }
         for record in batch.drain(..) {
-            let raw = match RawEvent::decode(&record) {
+            let mut raw = match RawEvent::decode(&record) {
                 Ok(raw) => raw,
                 Err(e) => {
                     tracing::warn!("skipping record: {e}");
                     continue;
                 }
             };
+            kernelwatch::procfs::resolve_ptrace(
+                &mut raw,
+                kernelwatch::event::ptrace_depth(&record),
+            );
             let now = raw.ktime_ns;
             let event = pipeline.enrich(raw.clone());
             if cli.containers_only && event.workload.scope == Scope::Host {

@@ -1,4 +1,4 @@
-# Synthetic recording that exercises every built-in rule.
+# Synthetic recording that exercises the original built-in rules. probes.ndjson covers the rest.
 {"record":"clock","epoch_offset_ns":1798502400000000000}
 {"record":"cgroup","id":1000,"path":"/system.slice/ssh.service"}
 {"record":"cgroup","id":3000,"path":"/kubepods/burstable/pod8a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d/4b7e1d9c0a2f3e5d6c8b7a9f0e1d2c3b4a5968778695a4b3c2d1e0f9a8b7c6d5"}

@@ -8,7 +8,7 @@ use aya_ebpf::{
     helpers::{
         bpf_get_current_cgroup_id, bpf_get_current_comm, bpf_get_current_pid_tgid,
         bpf_get_current_task, bpf_get_current_uid_gid, bpf_ktime_get_ns, bpf_probe_read_kernel,
-        generated::{bpf_probe_read_kernel_str, bpf_probe_read_user_str},
+        generated::{bpf_probe_read_kernel_str, bpf_probe_read_user, bpf_probe_read_user_str},
     },
     macros::{map, tracepoint},
     maps::{Array, LpmTrie, LruHashMap, PerCpuArray, RingBuf, lpm_trie::Key},
@@ -165,13 +165,132 @@ unsafe fn fill_header(h: *mut EventHeader, kind: u32) {
     }
 }
 
+#[inline(always)]
+fn creds(cfg: &Config) -> Creds {
+    // SAFETY: always callable from a tracepoint.
+    let c: u64 = rd(unsafe { bpf_get_current_task() }, cfg.task_cred_off);
+    Creds {
+        uid: rd(c, cfg.cred_uid_off),
+        euid: rd(c, cfg.cred_euid_off),
+        gid: rd(c, cfg.cred_gid_off),
+        egid: rd(c, cfg.cred_egid_off),
+        caps: rd(c, cfg.cred_cap_eff_off),
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CredCall {
+    old: Creds,
+    call: u64,
+}
+
+/// Credentials seen on entry to a syscall that may change them.
+#[map]
+static CREDS: LruHashMap<u64, CredCall> = LruHashMap::with_max_entries(4096, 0);
+
+/// Exec can move to another thread id, so its snapshot is keyed by process.
+#[inline(always)]
+fn exec_key() -> u64 {
+    bpf_get_current_pid_tgid() & 0xffff_ffff_0000_0000
+}
+
+#[inline(always)]
+fn cred_enter(key: u64, call: u64) -> u32 {
+    if foreign() {
+        return 0;
+    }
+    if let Some(cfg) = CONFIG.get(0) {
+        let _ = CREDS.insert(
+            &key,
+            &CredCall {
+                old: creds(cfg),
+                call,
+            },
+            0,
+        );
+    }
+    0
+}
+
+#[inline(always)]
+fn cred_exit(key: u64) {
+    // SAFETY: the value is copied out before removal.
+    let Some(c) = (unsafe { CREDS.get(&key) }).copied() else {
+        return;
+    };
+    let _ = CREDS.remove(&key);
+    let Some(cfg) = CONFIG.get(0) else {
+        return;
+    };
+    let new = creds(cfg);
+    let old = c.old;
+    if old.uid == new.uid
+        && old.euid == new.euid
+        && old.gid == new.gid
+        && old.egid == new.egid
+        && old.caps == new.caps
+    {
+        return;
+    }
+    let Some(mut entry) = EVENTS.reserve::<CredEvent>(0) else {
+        count_drop();
+        return;
+    };
+    let ev = entry.as_mut_ptr();
+    // SAFETY: `ev` is a live reservation.
+    unsafe {
+        fill_header(addr_of_mut!((*ev).header), KIND_CRED);
+        addr_of_mut!((*ev).old).write(old);
+        addr_of_mut!((*ev).new).write(new);
+        addr_of_mut!((*ev).call).write(c.call as u32);
+        addr_of_mut!((*ev)._pad).write(0);
+    }
+    entry.submit(0);
+}
+
+macro_rules! cred_probe {
+    ($($name:ident = $call:expr),*) => {$(
+        #[tracepoint]
+        pub fn $name(_ctx: TracePointContext) -> u32 {
+            cred_enter(bpf_get_current_pid_tgid(), $call)
+        }
+    )*};
+}
+
+cred_probe!(
+    on_setuid = 1,
+    on_setgid = 2,
+    on_setreuid = 3,
+    on_setregid = 4,
+    on_setresuid = 5,
+    on_setresgid = 6,
+    on_capset = 7
+);
+
+#[tracepoint]
+pub fn on_cred_exit(_ctx: TracePointContext) -> u32 {
+    cred_exit(bpf_get_current_pid_tgid());
+    0
+}
+
+/// Remembers credentials so that setuid binaries are noticed in `on_exec`.
+#[tracepoint]
+pub fn on_execve(_ctx: TracePointContext) -> u32 {
+    cred_enter(exec_key(), 0)
+}
+
 #[tracepoint]
 pub fn on_exec(ctx: TracePointContext) -> u32 {
     if foreign() {
         return 0;
     }
+    cred_exit(exec_key());
     // Field `__data_loc char[] filename`: low 16 bits hold the offset.
     let Ok(loc) = (unsafe { ctx.read_at::<u32>(8) }) else {
+        return 0;
+    };
+    let Some(cfg) = CONFIG.get(0) else {
         return 0;
     };
     let Some(mut entry) = EVENTS.reserve::<ExecEvent>(0) else {
@@ -179,7 +298,7 @@ pub fn on_exec(ctx: TracePointContext) -> u32 {
         return 0;
     };
     let ev = entry.as_mut_ptr();
-    // SAFETY: `ev` is a live reservation; every field is initialised before submit.
+    // SAFETY: `ev` is a live reservation; every field read later is initialised.
     unsafe {
         fill_header(addr_of_mut!((*ev).header), KIND_EXEC);
         let src = ctx.as_ptr().cast::<u8>().add((loc & 0xffff) as usize);
@@ -191,8 +310,220 @@ pub fn on_exec(ctx: TracePointContext) -> u32 {
         {
             (*addr_of_mut!((*ev).filename))[0] = 0;
         }
+        addr_of_mut!((*ev).args_len).write(0);
+        addr_of_mut!((*ev).args_truncated).write(0);
+        addr_of_mut!((*ev).exe_flags).write(0);
+        addr_of_mut!((*ev)._pad).write(0);
+        (*addr_of_mut!((*ev).exe_name))[0] = 0;
+
+        let mm: u64 = rd(bpf_get_current_task(), cfg.task_mm_off);
+        if mm != 0 {
+            let start: u64 = rd(mm, cfg.mm_arg_start_off);
+            let end: u64 = rd(mm, cfg.mm_arg_end_off);
+            if start != 0 && end > start {
+                let mut len = end - start;
+                if len > ARGS_LEN as u64 {
+                    len = ARGS_LEN as u64;
+                    addr_of_mut!((*ev).args_truncated).write(1);
+                }
+                // The stack of a fresh image is resident, so this read holds.
+                if bpf_probe_read_user(
+                    addr_of_mut!((*ev).args).cast(),
+                    len as u32,
+                    start as *const _,
+                ) == 0
+                {
+                    addr_of_mut!((*ev).args_len).write(len as u32);
+                }
+            }
+
+            // memfd files and deleted binaries have no links, whichever
+            // path or execveat form was used to run them.
+            let file: u64 = rd(mm, cfg.mm_exe_file_off);
+            if file != 0 {
+                let inode: u64 = rd(file, cfg.file_inode_off);
+                if inode != 0 && rd::<u32>(inode, cfg.inode_nlink_off) == 0 {
+                    addr_of_mut!((*ev).exe_flags).write(EXE_UNLINKED);
+                    let dentry: u64 = rd(file, cfg.file_dentry_off);
+                    let name: u64 = rd(dentry, cfg.dentry_name_off);
+                    bpf_probe_read_kernel_str(
+                        addr_of_mut!((*ev).exe_name).cast(),
+                        NAME_LEN as u32,
+                        name as *const _,
+                    );
+                }
+            }
+        }
     }
     entry.submit(0);
+    0
+}
+
+/// Arguments of a ptrace or memfd_create call, kept until it returns.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Call {
+    a: u64,
+    b: u64,
+}
+
+#[map]
+static CALLS: LruHashMap<u64, Call> = LruHashMap::with_max_entries(4096, 0);
+
+const PTRACE_ATTACH: u64 = 16;
+const PTRACE_SEIZE: u64 = 0x4206;
+
+#[inline(always)]
+fn take_call(ctx: &TracePointContext) -> Option<(Call, i32)> {
+    let id = bpf_get_current_pid_tgid();
+    // SAFETY: the value is copied out; `ret` is at offset 16 of sys_exit records.
+    unsafe {
+        let call = *CALLS.get(&id)?;
+        let _ = CALLS.remove(&id);
+        Some((call, ctx.read_at::<i64>(16).ok()? as i32))
+    }
+}
+
+#[tracepoint]
+pub fn on_ptrace(ctx: TracePointContext) -> u32 {
+    // SAFETY: fixed offsets of `syscalls:sys_enter_ptrace`.
+    let (Ok(a), Ok(b)) = (unsafe { ctx.read_at::<u64>(16) }, unsafe {
+        ctx.read_at::<u64>(24)
+    }) else {
+        return 0;
+    };
+    if (a == PTRACE_ATTACH || a == PTRACE_SEIZE) && !foreign() {
+        let _ = CALLS.insert(&bpf_get_current_pid_tgid(), &Call { a, b }, 0);
+    }
+    0
+}
+
+#[tracepoint]
+pub fn on_ptrace_exit(ctx: TracePointContext) -> u32 {
+    let Some((call, ret)) = take_call(&ctx) else {
+        return 0;
+    };
+    let Some(cfg) = CONFIG.get(0) else {
+        return 0;
+    };
+    // SAFETY: always callable from a tracepoint.
+    let pid: u64 = rd(unsafe { bpf_get_current_task() }, cfg.task_thread_pid_off);
+    let level: u32 = rd(pid, cfg.pid_level_off);
+    let base = if cfg.pidns_inum == 0 {
+        0
+    } else {
+        NS_LEVEL.get(0).copied().unwrap_or(level)
+    };
+    let Some(mut entry) = EVENTS.reserve::<PtraceEvent>(0) else {
+        count_drop();
+        return 0;
+    };
+    let ev = entry.as_mut_ptr();
+    // SAFETY: `ev` is a live reservation.
+    unsafe {
+        fill_header(addr_of_mut!((*ev).header), KIND_PTRACE);
+        addr_of_mut!((*ev).request).write(call.a as u32);
+        addr_of_mut!((*ev).target_pid).write(call.b as u32);
+        addr_of_mut!((*ev).ns_depth).write(level.saturating_sub(base));
+        addr_of_mut!((*ev).ret).write(ret);
+        addr_of_mut!((*ev).target_comm).write([0; COMM_LEN]);
+    }
+    entry.submit(0);
+    0
+}
+
+#[tracepoint]
+pub fn on_memfd(ctx: TracePointContext) -> u32 {
+    if foreign() {
+        return 0;
+    }
+    // SAFETY: fixed offsets of `syscalls:sys_enter_memfd_create`.
+    if let (Ok(a), Ok(b)) = (unsafe { ctx.read_at::<u64>(16) }, unsafe {
+        ctx.read_at::<u64>(24)
+    }) {
+        let _ = CALLS.insert(&bpf_get_current_pid_tgid(), &Call { a, b }, 0);
+    }
+    0
+}
+
+/// Emits after the call so the name is resident and the result is known.
+#[tracepoint]
+pub fn on_memfd_exit(ctx: TracePointContext) -> u32 {
+    let Some((call, fd)) = take_call(&ctx) else {
+        return 0;
+    };
+    let Some(mut entry) = EVENTS.reserve::<MemfdEvent>(0) else {
+        count_drop();
+        return 0;
+    };
+    let ev = entry.as_mut_ptr();
+    // SAFETY: `ev` is a live reservation.
+    unsafe {
+        fill_header(addr_of_mut!((*ev).header), KIND_MEMFD);
+        addr_of_mut!((*ev).flags).write(call.b as u32);
+        addr_of_mut!((*ev).fd).write(fd);
+        bpf_probe_read_user_str(
+            addr_of_mut!((*ev).name).cast(),
+            NAME_LEN as u32,
+            call.a as *const _,
+        );
+    }
+    entry.submit(0);
+    0
+}
+
+#[inline(always)]
+fn emit_module(ret: i32, taints: u32, name: *const u8) {
+    let Some(mut entry) = EVENTS.reserve::<ModuleEvent>(0) else {
+        count_drop();
+        return;
+    };
+    let ev = entry.as_mut_ptr();
+    // SAFETY: `ev` is a live reservation.
+    unsafe {
+        fill_header(addr_of_mut!((*ev).header), KIND_MODULE);
+        addr_of_mut!((*ev).ret).write(ret);
+        addr_of_mut!((*ev).taints).write(taints);
+        if name.is_null()
+            || bpf_probe_read_kernel_str(
+                addr_of_mut!((*ev).name).cast(),
+                NAME_LEN as u32,
+                name.cast(),
+            ) < 0
+        {
+            (*addr_of_mut!((*ev).name))[0] = 0;
+        }
+    }
+    entry.submit(0);
+}
+
+#[tracepoint]
+pub fn on_module_load(ctx: TracePointContext) -> u32 {
+    if foreign() {
+        return 0;
+    }
+    // SAFETY: fixed offsets of `module:module_load`.
+    unsafe {
+        if let (Ok(taints), Ok(loc)) = (ctx.read_at::<u32>(8), ctx.read_at::<u32>(12)) {
+            let name = ctx.as_ptr().cast::<u8>().add((loc & 0xffff) as usize);
+            emit_module(0, taints, name);
+        }
+    }
+    0
+}
+
+/// Failed `init_module` and `finit_module` calls, which never reach
+/// `module_load`. `EEXIST` only means the module is already there.
+#[tracepoint]
+pub fn on_module_exit(ctx: TracePointContext) -> u32 {
+    // SAFETY: `ret` is at offset 16 of sys_exit records.
+    if let Ok(ret) = unsafe { ctx.read_at::<i64>(16) }
+        && ret < 0
+        && ret != -17
+        && !foreign()
+    {
+        emit_module(ret as i32, 0, core::ptr::null());
+    }
     0
 }
 

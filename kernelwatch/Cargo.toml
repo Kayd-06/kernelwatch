@@ -25,6 +25,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 serde_norway = "0.9"
 globset = "0.4"
+regex = "1"
 ipnet = "2"
 ring = "0.17"
 bytes = "1"

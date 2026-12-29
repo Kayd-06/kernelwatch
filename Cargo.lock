@@ -1355,6 +1355,7 @@ dependencies = [
  "kube",
  "libc",
  "ratatui",
+ "regex",
  "ring",
  "rustls",
  "serde",

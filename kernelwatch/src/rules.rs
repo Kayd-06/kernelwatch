@@ -3,12 +3,15 @@
 use crate::event::{Event, EventBody, Scope};
 use globset::{GlobBuilder, GlobMatcher};
 use ipnet::IpNet;
+use regex::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::HashSet, net::IpAddr, path::Path, time::Duration};
+use std::{borrow::Cow, collections::HashSet, net::IpAddr, path::Path, time::Duration};
 
 pub const DEFAULT_RULES: &str = include_str!("../rules/default.yaml");
 pub const DEFAULT_DEDUP: Duration = Duration::from_secs(60);
+const MAX_REGEX_LEN: usize = 1024;
+const MAX_REGEX_SIZE: usize = 1 << 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum RuleError {
@@ -46,14 +49,44 @@ pub enum EventType {
     Exec,
     Open,
     Connect,
+    Cred,
+    Ptrace,
+    Module,
+    Memfd,
 }
 
 impl EventType {
+    pub const ALL: [Self; 7] = [
+        Self::Exec,
+        Self::Open,
+        Self::Connect,
+        Self::Cred,
+        Self::Ptrace,
+        Self::Module,
+        Self::Memfd,
+    ];
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Exec => "exec",
+            Self::Open => "open",
+            Self::Connect => "connect",
+            Self::Cred => "cred",
+            Self::Ptrace => "ptrace",
+            Self::Module => "module",
+            Self::Memfd => "memfd",
+        }
+    }
+
     pub fn of(body: &EventBody) -> Self {
         match body {
             EventBody::Exec { .. } => Self::Exec,
             EventBody::Open { .. } => Self::Open,
             EventBody::Connect { .. } => Self::Connect,
+            EventBody::Cred { .. } => Self::Cred,
+            EventBody::Ptrace { .. } => Self::Ptrace,
+            EventBody::Module { .. } => Self::Module,
+            EventBody::Memfd { .. } => Self::Memfd,
         }
     }
 }
@@ -106,6 +139,27 @@ enum Field {
     Pod,
     Container,
     Scope,
+    Args,
+    Cmdline,
+    ArgsTruncated,
+    UnlinkedExe,
+    Syscall,
+    OldUid,
+    NewUid,
+    OldEuid,
+    NewEuid,
+    OldGid,
+    NewGid,
+    OldEgid,
+    NewEgid,
+    ToRoot,
+    CapsGained,
+    Request,
+    TargetPid,
+    TargetComm,
+    Success,
+    Module,
+    Name,
 }
 
 #[derive(PartialEq, Eq)]
@@ -113,10 +167,14 @@ enum Ty {
     Str,
     Int(u32),
     Ip,
+    Bool,
+    List,
 }
 
 enum Val<'a> {
-    Str(&'a str),
+    Str(Cow<'a, str>),
+    Bool(bool),
+    List(&'a [String]),
     Int(u32),
     Ip(IpAddr),
 }
@@ -133,6 +191,27 @@ const FIELDS: &[(&str, Field)] = &[
     ("pod", Field::Pod),
     ("container", Field::Container),
     ("scope", Field::Scope),
+    ("args", Field::Args),
+    ("cmdline", Field::Cmdline),
+    ("args_truncated", Field::ArgsTruncated),
+    ("unlinked_exe", Field::UnlinkedExe),
+    ("syscall", Field::Syscall),
+    ("old_uid", Field::OldUid),
+    ("new_uid", Field::NewUid),
+    ("old_euid", Field::OldEuid),
+    ("new_euid", Field::NewEuid),
+    ("old_gid", Field::OldGid),
+    ("new_gid", Field::NewGid),
+    ("old_egid", Field::OldEgid),
+    ("new_egid", Field::NewEgid),
+    ("to_root", Field::ToRoot),
+    ("caps_gained", Field::CapsGained),
+    ("request", Field::Request),
+    ("target_pid", Field::TargetPid),
+    ("target_comm", Field::TargetComm),
+    ("success", Field::Success),
+    ("module", Field::Module),
+    ("name", Field::Name),
 ];
 
 impl Field {
@@ -155,13 +234,48 @@ impl Field {
             Self::Uid => Ty::Int(u32::MAX),
             Self::DstPort => Ty::Int(u16::MAX.into()),
             Self::DstIp => Ty::Ip,
+            Self::Args => Ty::List,
+            Self::ArgsTruncated => Ty::Bool,
+            Self::OldUid => Ty::Int(u32::MAX),
+            Self::NewUid => Ty::Int(u32::MAX),
+            Self::OldEuid => Ty::Int(u32::MAX),
+            Self::NewEuid => Ty::Int(u32::MAX),
+            Self::OldGid => Ty::Int(u32::MAX),
+            Self::NewGid => Ty::Int(u32::MAX),
+            Self::OldEgid => Ty::Int(u32::MAX),
+            Self::NewEgid => Ty::Int(u32::MAX),
+            Self::ToRoot => Ty::Bool,
+            Self::CapsGained => Ty::Bool,
+            Self::TargetPid => Ty::Int(u32::MAX),
+            Self::Success => Ty::Bool,
             _ => Ty::Str,
         }
     }
 
     fn applies(self, t: EventType) -> bool {
         match self {
-            Self::Filename => t != EventType::Connect,
+            Self::Filename => matches!(t, EventType::Exec | EventType::Open),
+            Self::Args => t == EventType::Exec,
+            Self::Cmdline => t == EventType::Exec,
+            Self::ArgsTruncated => t == EventType::Exec,
+            Self::UnlinkedExe => t == EventType::Exec,
+            Self::Syscall => t == EventType::Cred,
+            Self::OldUid => t == EventType::Cred,
+            Self::NewUid => t == EventType::Cred,
+            Self::OldEuid => t == EventType::Cred,
+            Self::NewEuid => t == EventType::Cred,
+            Self::OldGid => t == EventType::Cred,
+            Self::NewGid => t == EventType::Cred,
+            Self::OldEgid => t == EventType::Cred,
+            Self::NewEgid => t == EventType::Cred,
+            Self::ToRoot => t == EventType::Cred,
+            Self::CapsGained => t == EventType::Cred,
+            Self::Request => t == EventType::Ptrace,
+            Self::TargetPid => t == EventType::Ptrace,
+            Self::TargetComm => t == EventType::Ptrace,
+            Self::Success => matches!(t, EventType::Ptrace | EventType::Module),
+            Self::Module => t == EventType::Module,
+            Self::Name => t == EventType::Memfd,
             Self::Access => t == EventType::Open,
             Self::DstIp | Self::DstPort => t == EventType::Connect,
             _ => true,
@@ -172,6 +286,8 @@ impl Field {
         match self {
             Self::Scope => Some(&["host", "container", "pod"]),
             Self::Access => Some(&["read", "write"]),
+            Self::Request => Some(&["attach", "seize"]),
+            Self::Syscall => Some(&kernelwatch_common::CRED_CALLS),
             _ => None,
         }
     }
@@ -179,34 +295,126 @@ impl Field {
     fn get<'a>(self, c: &Ctx<'a>) -> Option<Val<'a>> {
         let (p, w, b) = (&c.event.process, &c.event.workload, &c.event.body);
         Some(match self {
-            Self::Comm => Val::Str(&p.comm),
-            Self::ParentComm => Val::Str(c.parent_comm?),
+            Self::Comm => Val::Str((&p.comm).into()),
+            Self::ParentComm => Val::Str((c.parent_comm?).into()),
             Self::Uid => Val::Int(p.uid),
-            Self::Namespace => Val::Str(w.namespace.as_deref()?),
-            Self::Pod => Val::Str(w.pod.as_deref()?),
-            Self::Container => Val::Str(w.container.as_deref()?),
-            Self::Scope => Val::Str(match w.scope {
+            Self::Namespace => Val::Str((w.namespace.as_deref()?).into()),
+            Self::Pod => Val::Str((w.pod.as_deref()?).into()),
+            Self::Container => Val::Str((w.container.as_deref()?).into()),
+            Self::Scope => Val::Str(Cow::Borrowed(match w.scope {
                 Scope::Host => "host",
                 Scope::Container => "container",
                 Scope::Pod => "pod",
-            }),
+            })),
             Self::Filename => match b {
-                EventBody::Exec { filename } | EventBody::Open { filename, .. } => {
-                    Val::Str(filename)
+                EventBody::Exec { filename, .. } | EventBody::Open { filename, .. } => {
+                    Val::Str((filename).into())
                 }
                 _ => return None,
             },
             Self::Access => match b {
                 // O_WRONLY, O_RDWR, O_CREAT or O_TRUNC.
-                EventBody::Open { flags, .. } => Val::Str(if flags & (0o3 | 0o100 | 0o1000) != 0 {
-                    "write"
-                } else {
-                    "read"
-                }),
+                EventBody::Open { flags, .. } => {
+                    Val::Str(Cow::Borrowed(if flags & (0o3 | 0o100 | 0o1000) != 0 {
+                        "write"
+                    } else {
+                        "read"
+                    }))
+                }
                 _ => return None,
             },
             Self::DstIp => match b {
                 EventBody::Connect { dst_ip, .. } => Val::Ip(dst_ip.to_canonical()),
+                _ => return None,
+            },
+            Self::Args => match b {
+                EventBody::Exec { args, .. } => Val::List(args),
+                _ => return None,
+            },
+            Self::Cmdline => match b {
+                EventBody::Exec { args, .. } if !args.is_empty() => {
+                    Val::Str(Cow::Owned(args.join(" ")))
+                }
+                _ => return None,
+            },
+            Self::ArgsTruncated => match b {
+                EventBody::Exec { args_truncated, .. } => Val::Bool(*args_truncated),
+                _ => return None,
+            },
+            Self::UnlinkedExe => match b {
+                EventBody::Exec { unlinked_exe, .. } => Val::Str(unlinked_exe.as_deref()?.into()),
+                _ => return None,
+            },
+            Self::Syscall => match b {
+                EventBody::Cred { syscall, .. } => Val::Str(syscall.into()),
+                _ => return None,
+            },
+            Self::OldUid => match b {
+                EventBody::Cred { old_uid, .. } => Val::Int(*old_uid),
+                _ => return None,
+            },
+            Self::NewUid => match b {
+                EventBody::Cred { new_uid, .. } => Val::Int(*new_uid),
+                _ => return None,
+            },
+            Self::OldEuid => match b {
+                EventBody::Cred { old_euid, .. } => Val::Int(*old_euid),
+                _ => return None,
+            },
+            Self::NewEuid => match b {
+                EventBody::Cred { new_euid, .. } => Val::Int(*new_euid),
+                _ => return None,
+            },
+            Self::OldGid => match b {
+                EventBody::Cred { old_gid, .. } => Val::Int(*old_gid),
+                _ => return None,
+            },
+            Self::NewGid => match b {
+                EventBody::Cred { new_gid, .. } => Val::Int(*new_gid),
+                _ => return None,
+            },
+            Self::OldEgid => match b {
+                EventBody::Cred { old_egid, .. } => Val::Int(*old_egid),
+                _ => return None,
+            },
+            Self::NewEgid => match b {
+                EventBody::Cred { new_egid, .. } => Val::Int(*new_egid),
+                _ => return None,
+            },
+            Self::ToRoot => match b {
+                EventBody::Cred { to_root, .. } => Val::Bool(*to_root),
+                _ => return None,
+            },
+            Self::CapsGained => match b {
+                EventBody::Cred {
+                    old_caps, new_caps, ..
+                } => Val::Bool(new_caps & !old_caps != 0),
+                _ => return None,
+            },
+            Self::Request => match b {
+                EventBody::Ptrace { request, .. } => Val::Str(request.into()),
+                _ => return None,
+            },
+            Self::TargetPid => match b {
+                EventBody::Ptrace { target_pid, .. } => Val::Int(*target_pid),
+                _ => return None,
+            },
+            Self::TargetComm => match b {
+                EventBody::Ptrace { target_comm, .. } => Val::Str(target_comm.as_deref()?.into()),
+                _ => return None,
+            },
+            Self::Success => match b {
+                EventBody::Ptrace { success, .. } | EventBody::Module { success, .. } => {
+                    Val::Bool(*success)
+                }
+                _ => return None,
+            },
+            Self::Module => match b {
+                EventBody::Module { module, .. } => Val::Str(module.into()),
+                _ => return None,
+            },
+            Self::Name => match b {
+                EventBody::Memfd { name, .. } => Val::Str(name.into()),
                 _ => return None,
             },
             Self::DstPort => match b {
@@ -224,6 +432,9 @@ enum Op {
     Prefix(Vec<String>),
     Suffix(Vec<String>),
     Glob(Vec<GlobMatcher>),
+    Contains(Vec<String>),
+    Regex(Vec<Regex>),
+    Bool(bool),
     EqInt(u32),
     InInt(HashSet<u32>),
     EqIp(IpAddr),
@@ -239,26 +450,44 @@ enum Cond {
     Leaf(Field, Op),
 }
 
+impl Op {
+    fn test_str(&self, s: &str) -> bool {
+        match self {
+            Self::EqStr(v) => s == v,
+            Self::InStr(v) => v.contains(s),
+            Self::Prefix(v) => v.iter().any(|p| s.starts_with(p.as_str())),
+            Self::Suffix(v) => v.iter().any(|p| s.ends_with(p.as_str())),
+            Self::Glob(v) => v.iter().any(|g| g.is_match(s)),
+            Self::Contains(v) => v.iter().any(|p| s.contains(p.as_str())),
+            Self::Regex(v) => v.iter().any(|re| re.is_match(s)),
+            _ => false,
+        }
+    }
+
+    fn test(&self, val: &Val) -> bool {
+        match (val, self) {
+            (Val::Str(s), _) => self.test_str(s),
+            // A list matches when any element does.
+            (Val::List(l), _) => l.iter().any(|s| self.test_str(s)),
+            (Val::Bool(b), Self::Bool(v)) => b == v,
+            (Val::Int(n), Self::EqInt(v)) => n == v,
+            (Val::Int(n), Self::InInt(v)) => v.contains(n),
+            (Val::Ip(a), Self::EqIp(v)) => a == v,
+            (Val::Ip(a), Self::InIp(v)) => v.contains(a),
+            (Val::Ip(a), Self::Cidr(v)) => v.iter().any(|n| n.contains(a)),
+            _ => false,
+        }
+    }
+}
+
 impl Cond {
     fn eval(&self, c: &Ctx) -> bool {
         match self {
             Self::All(v) => v.iter().all(|x| x.eval(c)),
             Self::Any(v) => v.iter().any(|x| x.eval(c)),
             Self::Not(x) => !x.eval(c),
-            Self::Leaf(f, op) => match (f.get(c), op) {
-                (Some(Val::Str(s)), Op::EqStr(v)) => s == v,
-                (Some(Val::Str(s)), Op::InStr(v)) => v.contains(s),
-                (Some(Val::Str(s)), Op::Prefix(v)) => v.iter().any(|p| s.starts_with(p.as_str())),
-                (Some(Val::Str(s)), Op::Suffix(v)) => v.iter().any(|p| s.ends_with(p.as_str())),
-                (Some(Val::Str(s)), Op::Glob(v)) => v.iter().any(|g| g.is_match(s)),
-                (Some(Val::Int(n)), Op::EqInt(v)) => n == *v,
-                (Some(Val::Int(n)), Op::InInt(v)) => v.contains(&n),
-                (Some(Val::Ip(a)), Op::EqIp(v)) => a == *v,
-                (Some(Val::Ip(a)), Op::InIp(v)) => v.contains(&a),
-                (Some(Val::Ip(a)), Op::Cidr(v)) => v.iter().any(|n| n.contains(&a)),
-                // A missing field never matches.
-                _ => false,
-            },
+            // A missing field never matches.
+            Self::Leaf(f, op) => f.get(c).is_some_and(|v| op.test(&v)),
         }
     }
 
@@ -333,7 +562,30 @@ fn compile_op(name: &str, f: Field, op: &str, v: &Value) -> Result<Op, String> {
     if op == "in" && !v.is_array() {
         return Err(format!("{name}: `in` expects a list"));
     }
-    match (op, f.ty()) {
+    let ty = match f.ty() {
+        Ty::List => Ty::Str,
+        other => other,
+    };
+    match (op, ty) {
+        ("equals", Ty::Bool) => v
+            .as_bool()
+            .map(Op::Bool)
+            .ok_or_else(|| format!("{name} expects true or false, got {v}")),
+        ("contains", Ty::Str) => Ok(Op::Contains(many(&|x| string(name, f, x))?)),
+        ("regex", Ty::Str) => many(&|x| string(name, f, x))?
+            .iter()
+            .map(|p| {
+                if p.len() > MAX_REGEX_LEN {
+                    return Err(format!("regex longer than {MAX_REGEX_LEN} bytes"));
+                }
+                RegexBuilder::new(p)
+                    .size_limit(MAX_REGEX_SIZE)
+                    .dfa_size_limit(MAX_REGEX_SIZE)
+                    .build()
+                    .map_err(|e| format!("invalid regex {p:?}: {e}"))
+            })
+            .collect::<Result<_, _>>()
+            .map(Op::Regex),
         ("equals", Ty::Str) => Ok(Op::EqStr(string(name, f, v)?)),
         ("equals", Ty::Int(m)) => Ok(Op::EqInt(int(name, m, v)?)),
         ("equals", Ty::Ip) => Ok(Op::EqIp(ip(v)?)),
@@ -371,11 +623,11 @@ fn compile_op(name: &str, f: Field, op: &str, v: &Value) -> Result<Op, String> {
             })
             .collect::<Result<_, _>>()
             .map(Op::Cidr),
-        ("prefix" | "suffix" | "glob" | "cidr", _) => {
+        ("prefix" | "suffix" | "glob" | "cidr" | "contains" | "regex", _) | ("in", Ty::Bool) => {
             Err(format!("operator `{op}` cannot be used on {name}"))
         }
         _ => Err(format!(
-            "unknown operator {op:?} (expected equals, in, prefix, suffix, glob, cidr)"
+            "unknown operator {op:?} (expected equals, in, prefix, suffix, contains, glob, regex, cidr)"
         )),
     }
 }
@@ -417,8 +669,15 @@ fn compile_cond(v: &Value, t: EventType, depth: usize) -> Result<Cond, String> {
         "all" => Ok(Cond::All(group()?)),
         "any" => Ok(Cond::Any(group()?)),
         "not" => Ok(Cond::Not(Box::new(compile_cond(val, t, depth + 1)?))),
+        "args_contains" | "args_glob" | "args_regex" => {
+            if t != EventType::Exec {
+                return Err(format!("`{key}` is not available on {t:?} events"));
+            }
+            let op = compile_op("args", Field::Args, &key[5..], val)?;
+            Ok(Cond::Leaf(Field::Args, op))
+        }
         other => Err(format!(
-            "unknown condition {other:?} (expected field, all, any or not)"
+            "unknown condition {other:?} (expected field, all, any, not, args_contains, args_glob or args_regex)"
         )),
     }
 }
@@ -600,7 +859,7 @@ pub(crate) mod tests {
     }
 
     pub fn exec(f: &str) -> Event {
-        event("bash", EventBody::Exec { filename: f.into() })
+        event("bash", EventBody::exec(f))
     }
 
     pub fn conn(ip: &str, port: u16) -> Event {
@@ -675,6 +934,43 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn args_operators() {
+        let e = event(
+            "bash",
+            EventBody::Exec {
+                filename: "/bin/bash".into(),
+                args: vec!["bash".into(), "-c".into(), "curl x | sh".into()],
+                args_truncated: true,
+                unlinked_exe: Some("memfd:x".into()),
+            },
+        );
+        for (m, want) in [
+            ("{args_contains: curl}", true),
+            ("{args_contains: [wget, curl]}", true),
+            ("{args_contains: 'bash -c'}", false),
+            ("{args_glob: '-?'}", true),
+            ("{args_glob: 'zsh*'}", false),
+            ("{args_regex: 'curl .*\\| sh'}", true),
+            ("{field: args, equals: '-c'}", true),
+            ("{field: args, in: ['-i', '-x']}", false),
+            ("{field: args, contains: sh}", true),
+            ("{field: cmdline, equals: 'bash -c curl x | sh'}", true),
+            ("{field: cmdline, regex: '^bash -c'}", true),
+            ("{field: cmdline, contains: '-c curl'}", true),
+            ("{field: args_truncated, equals: true}", true),
+            ("{field: unlinked_exe, prefix: 'memfd:'}", true),
+        ] {
+            assert_eq!(hit("exec", m, &e), want, "{m}");
+        }
+        let bare = exec("/bin/bash");
+        assert!(!hit("exec", "{args_glob: '*'}", &bare));
+        assert!(!hit("exec", "{field: cmdline, regex: '.*'}", &bare));
+        assert!(!hit("exec", "{field: unlinked_exe, glob: '*'}", &bare));
+        let long = format!("{{args_regex: '{}'}}", "a".repeat(MAX_REGEX_LEN + 1));
+        assert!(one("exec", &long, "").is_err());
+    }
+
+    #[test]
     fn access_and_parent_comm() {
         let open = |flags| {
             event(
@@ -741,7 +1037,22 @@ pub(crate) mod tests {
                 "invalid CIDR",
             ),
             ("exec", "{field: comm, glob: '[a'}", "", "invalid glob"),
-            ("exec", "{field: comm, regex: x}", "", "unknown operator"),
+            ("exec", "{field: comm, like: x}", "", "unknown operator"),
+            ("exec", "{args_regex: '('}", "", "invalid regex"),
+            (
+                "exec",
+                "{args_regex: '\\w{1000}{1000}'}",
+                "",
+                "invalid regex",
+            ),
+            ("connect", "{args_contains: x}", "", "not available"),
+            (
+                "cred",
+                "{field: to_root, equals: yes1}",
+                "",
+                "true or false",
+            ),
+            ("cred", "{field: filename, equals: x}", "", "not available"),
             (
                 "exec",
                 "{field: comm, cidr: 10.0.0.0/8}",
@@ -803,7 +1114,7 @@ pub(crate) mod tests {
     #[test]
     fn builtin_rules_compile_and_are_bounded() {
         let rs = RuleSet::builtin();
-        assert!((8..=12).contains(&rs.rules.len()));
+        assert_eq!(rs.rules.len(), 20);
         let (prefixes, unbounded) = rs.watch_prefixes();
         assert!(unbounded.is_empty(), "{unbounded:?}");
         assert!(prefixes.iter().any(|p| p == "/etc/"));

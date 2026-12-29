@@ -29,13 +29,15 @@ use tokio::net::TcpListener;
 const BUCKETS_US: [u64; 11] = [
     10, 25, 50, 100, 250, 500, 1_000, 5_000, 10_000, 50_000, 250_000,
 ];
-const TYPES: [&str; 3] = ["exec", "open", "connect"];
+const TYPES: [&str; 7] = [
+    "exec", "open", "connect", "cred", "ptrace", "module", "memfd",
+];
 
 type StatsFn = Box<dyn Fn() -> Stats + Send + Sync>;
 
 #[derive(Default)]
 pub struct Metrics {
-    events: [AtomicU64; 3],
+    events: [AtomicU64; 7],
     dropped: AtomicU64,
     alerts: Mutex<BTreeMap<(String, &'static str), u64>>,
     rules: AtomicU64,
@@ -95,12 +97,7 @@ impl Metrics {
     }
 
     pub fn event(&self, body: &EventBody) {
-        let i = match EventType::of(body) {
-            EventType::Exec => 0,
-            EventType::Open => 1,
-            EventType::Connect => 2,
-        };
-        self.events[i].fetch_add(1, Relaxed);
+        self.events[EventType::of(body) as usize].fetch_add(1, Relaxed);
     }
 
     pub fn alert(&self, a: &Alert) {
@@ -342,7 +339,7 @@ mod tests {
             "kernelwatch_events_dropped_total 5",
             "kernelwatch_alerts_total{rule_id=\"shell-in-container\",severity=\"medium\"} 1",
             "kernelwatch_alerts_total{rule_id=\"read-shadow\",severity=\"high\"} 0",
-            "kernelwatch_rules_loaded 12",
+            "kernelwatch_rules_loaded 20",
             "kernelwatch_pods_tracked 0",
             "kernelwatch_webhook_deliveries_total{result=\"failure\"} 2",
             "kernelwatch_webhook_queue_dropped_total 1",

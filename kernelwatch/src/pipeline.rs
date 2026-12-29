@@ -101,9 +101,7 @@ mod tests {
                 containers: HashMap::from([(CID.into(), "server".into())]),
             });
         }
-        let raw = sample(EventBody::Exec {
-            filename: "/bin/sh".into(),
-        });
+        let raw = sample(EventBody::exec("/bin/sh"));
         Pipeline::new(cg, pods, 0).handle(&raw.encode()).unwrap()
     }
 

@@ -18,7 +18,7 @@ const path = join(dir, 'xss.ndjson');
 writeFileSync(path, [
   { record: 'cgroup', id: 9, path: '/kubepods/pod' + uid + '/' + cid },
   { record: 'pod', uid, name: pod, namespace: ns, containers: { [cid]: '<b>c</b>' } },
-  ev(1), { ...ev(2), comm: 'nsenter', filename: '/usr/bin/nsenter' }, ev(5),
+  ev(1), { ...ev(2), comm: 'nsenter', filename: '/usr/bin/nsenter', args: ['nsenter', file + '-arg'], args_truncated: true }, ev(5),
 ].map((r) => JSON.stringify(r)).join('\n'));
 
 // The second event arrives over SSE after the page has loaded.
@@ -33,6 +33,7 @@ try {
   assert.ok((await text('#event-rows')).includes(file));
   assert.ok((await text('#event-rows')).includes(comm));
   assert.ok((await text('#alert-list')).includes(pod));
+  assert.ok((await text('#alert-list')).includes('nsenter ' + file + '-arg …'));
   assert.ok((await text('#f-ns')).includes(ns));
   assert.ok(await inert(), 'markup injected into the page');
 

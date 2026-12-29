@@ -40,6 +40,14 @@ pub struct RawEvent {
 pub enum EventBody {
     Exec {
         filename: String,
+        /// Command-line arguments, including argv[0]. Absent in old recordings.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        args: Vec<String>,
+        #[serde(default, skip_serializing_if = "is_false")]
+        args_truncated: bool,
+        /// Set when the executed file has no link on disk, e.g. `memfd:x`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unlinked_exe: Option<String>,
     },
     Connect {
         dst_ip: IpAddr,
@@ -50,6 +58,193 @@ pub enum EventBody {
         dfd: i32,
         flags: u32,
     },
+    /// Credentials changed.
+    Cred {
+        /// The syscall responsible, or `execve`.
+        syscall: String,
+        old_uid: u32,
+        new_uid: u32,
+        old_euid: u32,
+        new_euid: u32,
+        old_gid: u32,
+        new_gid: u32,
+        old_egid: u32,
+        new_egid: u32,
+        /// Effective capabilities as a hex mask.
+        #[serde(with = "hex")]
+        old_caps: u64,
+        #[serde(with = "hex")]
+        new_caps: u64,
+        /// The real or effective uid went from non-zero to zero.
+        #[serde(default)]
+        to_root: bool,
+    },
+    Ptrace {
+        /// `attach` or `seize`.
+        request: String,
+        target_pid: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_comm: Option<String>,
+        success: bool,
+    },
+    Module {
+        /// Empty when the load failed.
+        module: String,
+        #[serde(default)]
+        taints: u32,
+        success: bool,
+    },
+    Memfd {
+        name: String,
+        flags: u32,
+        /// The new descriptor, or a negative errno.
+        fd: i32,
+    },
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+mod hex {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(v: &u64, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&format!("{v:#x}"))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+        let s = String::deserialize(d)?;
+        u64::from_str_radix(s.strip_prefix("0x").unwrap_or(&s), 16).map_err(D::Error::custom)
+    }
+}
+
+const PTRACE_ATTACH: u32 = 16;
+const PTRACE_SEIZE: u32 = 0x4206;
+
+impl EventBody {
+    /// An exec event without arguments.
+    pub fn exec(filename: &str) -> Self {
+        Self::Exec {
+            filename: filename.to_owned(),
+            args: Vec::new(),
+            args_truncated: false,
+            unlinked_exe: None,
+        }
+    }
+
+    /// Short human-readable description of what the event acted on.
+    pub fn summary(&self) -> String {
+        match self {
+            Self::Exec {
+                filename,
+                args,
+                args_truncated,
+                unlinked_exe,
+            } => {
+                let mut s = if args.is_empty() {
+                    filename.clone()
+                } else {
+                    args.join(" ")
+                };
+                if *args_truncated {
+                    s.push_str(" …");
+                }
+                if let Some(x) = unlinked_exe {
+                    s.push_str(&format!(" (unlinked: {x})"));
+                }
+                s
+            }
+            Self::Open { filename, .. } => filename.clone(),
+            Self::Connect { dst_ip, dst_port } => {
+                std::net::SocketAddr::new(*dst_ip, *dst_port).to_string()
+            }
+            Self::Cred {
+                syscall,
+                old_uid,
+                new_uid,
+                old_euid,
+                new_euid,
+                old_gid,
+                new_gid,
+                old_egid,
+                new_egid,
+                old_caps,
+                new_caps,
+                ..
+            } => {
+                let mut s = syscall.clone();
+                for (n, o, v) in [
+                    ("uid", old_uid, new_uid),
+                    ("euid", old_euid, new_euid),
+                    ("gid", old_gid, new_gid),
+                    ("egid", old_egid, new_egid),
+                ] {
+                    if o != v {
+                        s.push_str(&format!(" {n} {o}->{v}"));
+                    }
+                }
+                if old_caps != new_caps {
+                    s.push_str(&format!(" caps {old_caps:#x}->{new_caps:#x}"));
+                }
+                s
+            }
+            Self::Ptrace {
+                request,
+                target_pid,
+                target_comm,
+                success,
+            } => {
+                let comm = target_comm
+                    .as_ref()
+                    .map(|c| format!(" ({c})"))
+                    .unwrap_or_default();
+                let res = if *success { "" } else { " denied" };
+                format!("{request} pid {target_pid}{comm}{res}")
+            }
+            Self::Module {
+                module, success, ..
+            } => match (success, module.is_empty()) {
+                (true, _) => format!("loaded {module}"),
+                (false, true) => "load failed".into(),
+                (false, false) => format!("load of {module} failed"),
+            },
+            Self::Memfd { name, fd, .. } => format!("{name} fd {fd}"),
+        }
+    }
+}
+
+/// Splits a NUL-separated argument block. Returns the arguments and whether
+/// any were cut off.
+pub fn decode_args(block: &[u8], mut truncated: bool) -> (Vec<String>, bool) {
+    let mut args = Vec::new();
+    let mut rest = block;
+    while !rest.is_empty() {
+        if args.len() == MAX_ARGS {
+            truncated = true;
+            break;
+        }
+        let end = rest.iter().position(|b| *b == 0).unwrap_or(rest.len());
+        args.push(String::from_utf8_lossy(&rest[..end]).into_owned());
+        rest = rest.get(end + 1..).unwrap_or_default();
+    }
+    (args, truncated)
+}
+
+fn encode_args(args: &[String], mut truncated: bool) -> ([u8; ARGS_LEN], u32, bool) {
+    let mut out = [0u8; ARGS_LEN];
+    let mut n = 0;
+    for a in args {
+        for &b in a.as_bytes().iter().chain(&[0]) {
+            if n == ARGS_LEN {
+                truncated = true;
+                return (out, n as u32, truncated);
+            }
+            out[n] = b;
+            n += 1;
+        }
+    }
+    (out, n as u32, truncated)
 }
 
 /// # Safety
@@ -59,6 +254,10 @@ unsafe trait Wire: Copy {}
 unsafe impl Wire for ExecEvent {}
 unsafe impl Wire for ConnectEvent {}
 unsafe impl Wire for OpenEvent {}
+unsafe impl Wire for CredEvent {}
+unsafe impl Wire for PtraceEvent {}
+unsafe impl Wire for ModuleEvent {}
+unsafe impl Wire for MemfdEvent {}
 
 fn read<T: Wire>(bytes: &[u8]) -> T {
     assert_eq!(bytes.len(), size_of::<T>());
@@ -82,6 +281,21 @@ fn fixed<const N: usize>(s: &str) -> [u8; N] {
     let n = s.len().min(N - 1);
     out[..n].copy_from_slice(&s.as_bytes()[..n]);
     out
+}
+
+/// PID namespace levels between a ptrace caller and the agent. Zero for
+/// every other record.
+pub fn ptrace_depth(bytes: &[u8]) -> u32 {
+    let at = |o: usize| {
+        bytes
+            .get(o..o + 4)
+            .map_or(0, |b| u32::from_ne_bytes(b.try_into().unwrap()))
+    };
+    if at(16) == KIND_PTRACE {
+        at(std::mem::offset_of!(PtraceEvent, ns_depth))
+    } else {
+        0
+    }
 }
 
 impl RawEvent {
@@ -116,10 +330,15 @@ impl RawEvent {
         Ok(match kind {
             KIND_EXEC => {
                 let e: ExecEvent = read(bytes);
+                let len = (e.args_len as usize).min(ARGS_LEN);
+                let (args, args_truncated) = decode_args(&e.args[..len], e.args_truncated != 0);
                 Self::from_header(
                     &e.header,
                     EventBody::Exec {
                         filename: cstr(&e.filename),
+                        args,
+                        args_truncated,
+                        unlinked_exe: (e.exe_flags & EXE_UNLINKED != 0).then(|| cstr(&e.exe_name)),
                     },
                 )
             }
@@ -137,6 +356,71 @@ impl RawEvent {
                     EventBody::Connect {
                         dst_ip,
                         dst_port: e.dport,
+                    },
+                )
+            }
+            KIND_CRED => {
+                let e: CredEvent = read(bytes);
+                let (o, n) = (e.old, e.new);
+                Self::from_header(
+                    &e.header,
+                    EventBody::Cred {
+                        syscall: CRED_CALLS
+                            .get(e.call as usize)
+                            .copied()
+                            .unwrap_or("unknown")
+                            .into(),
+                        old_uid: o.uid,
+                        new_uid: n.uid,
+                        old_euid: o.euid,
+                        new_euid: n.euid,
+                        old_gid: o.gid,
+                        new_gid: n.gid,
+                        old_egid: o.egid,
+                        new_egid: n.egid,
+                        old_caps: o.caps,
+                        new_caps: n.caps,
+                        to_root: (o.euid != 0 && n.euid == 0) || (o.uid != 0 && n.uid == 0),
+                    },
+                )
+            }
+            KIND_PTRACE => {
+                let e: PtraceEvent = read(bytes);
+                let comm = cstr(&e.target_comm);
+                Self::from_header(
+                    &e.header,
+                    EventBody::Ptrace {
+                        request: if e.request == PTRACE_SEIZE {
+                            "seize"
+                        } else {
+                            "attach"
+                        }
+                        .into(),
+                        target_pid: e.target_pid,
+                        target_comm: (!comm.is_empty()).then_some(comm),
+                        success: e.ret == 0,
+                    },
+                )
+            }
+            KIND_MODULE => {
+                let e: ModuleEvent = read(bytes);
+                Self::from_header(
+                    &e.header,
+                    EventBody::Module {
+                        module: cstr(&e.name),
+                        taints: e.taints,
+                        success: e.ret == 0,
+                    },
+                )
+            }
+            KIND_MEMFD => {
+                let e: MemfdEvent = read(bytes);
+                Self::from_header(
+                    &e.header,
+                    EventBody::Memfd {
+                        name: cstr(&e.name),
+                        flags: e.flags,
+                        fd: e.fd,
                     },
                 )
             }
@@ -168,10 +452,28 @@ impl RawEvent {
             comm: fixed(&self.comm),
         };
         match &self.body {
-            EventBody::Exec { filename } => write(&ExecEvent {
-                header: header(KIND_EXEC),
-                filename: fixed(filename),
-            }),
+            EventBody::Exec {
+                filename,
+                args,
+                args_truncated,
+                unlinked_exe,
+            } => {
+                let (args, args_len, truncated) = encode_args(args, *args_truncated);
+                write(&ExecEvent {
+                    header: header(KIND_EXEC),
+                    filename: fixed(filename),
+                    args_len,
+                    args_truncated: truncated.into(),
+                    exe_flags: if unlinked_exe.is_some() {
+                        EXE_UNLINKED
+                    } else {
+                        0
+                    },
+                    _pad: 0,
+                    exe_name: fixed(unlinked_exe.as_deref().unwrap_or("")),
+                    args,
+                })
+            }
             EventBody::Connect { dst_ip, dst_port } => {
                 let (family, daddr) = match dst_ip {
                     IpAddr::V4(ip) => {
@@ -198,6 +500,71 @@ impl RawEvent {
                 dfd: *dfd,
                 flags: *flags,
                 filename: fixed(filename),
+            }),
+            EventBody::Cred {
+                syscall,
+                old_uid,
+                new_uid,
+                old_euid,
+                new_euid,
+                old_gid,
+                new_gid,
+                old_egid,
+                new_egid,
+                old_caps,
+                new_caps,
+                ..
+            } => write(&CredEvent {
+                header: header(KIND_CRED),
+                old: Creds {
+                    uid: *old_uid,
+                    euid: *old_euid,
+                    gid: *old_gid,
+                    egid: *old_egid,
+                    caps: *old_caps,
+                },
+                new: Creds {
+                    uid: *new_uid,
+                    euid: *new_euid,
+                    gid: *new_gid,
+                    egid: *new_egid,
+                    caps: *new_caps,
+                },
+                call: CRED_CALLS.iter().position(|c| c == syscall).unwrap_or(0) as u32,
+                _pad: 0,
+            }),
+            EventBody::Ptrace {
+                request,
+                target_pid,
+                target_comm,
+                success,
+            } => write(&PtraceEvent {
+                header: header(KIND_PTRACE),
+                request: if request == "seize" {
+                    PTRACE_SEIZE
+                } else {
+                    PTRACE_ATTACH
+                },
+                target_pid: *target_pid,
+                ns_depth: 0,
+                ret: if *success { 0 } else { -1 },
+                target_comm: fixed(target_comm.as_deref().unwrap_or("")),
+            }),
+            EventBody::Module {
+                module,
+                taints,
+                success,
+            } => write(&ModuleEvent {
+                header: header(KIND_MODULE),
+                ret: if *success { 0 } else { -1 },
+                taints: *taints,
+                name: fixed(module),
+            }),
+            EventBody::Memfd { name, flags, fd } => write(&MemfdEvent {
+                header: header(KIND_MEMFD),
+                flags: *flags,
+                fd: *fd,
+                name: fixed(name),
             }),
         }
     }
@@ -299,8 +666,48 @@ mod tests {
     #[test]
     fn round_trips_every_kind() {
         for body in [
+            EventBody::exec("/usr/bin/curl"),
             EventBody::Exec {
-                filename: "/usr/bin/curl".into(),
+                filename: "/dev/fd/3".into(),
+                args: vec!["x".into(), String::new(), "-v".into()],
+                args_truncated: true,
+                unlinked_exe: Some("memfd:x".into()),
+            },
+            EventBody::Cred {
+                syscall: "setresuid".into(),
+                old_uid: 1000,
+                new_uid: 0,
+                old_euid: 1000,
+                new_euid: 0,
+                old_gid: 1,
+                new_gid: 2,
+                old_egid: 3,
+                new_egid: 4,
+                old_caps: 0,
+                new_caps: 0x1ff_ffff_ffff,
+                to_root: true,
+            },
+            EventBody::Ptrace {
+                request: "seize".into(),
+                target_pid: 7,
+                target_comm: Some("sshd".into()),
+                success: false,
+            },
+            EventBody::Ptrace {
+                request: "attach".into(),
+                target_pid: 7,
+                target_comm: None,
+                success: true,
+            },
+            EventBody::Module {
+                module: "dummy".into(),
+                taints: 4096,
+                success: true,
+            },
+            EventBody::Memfd {
+                name: "payload".into(),
+                flags: 1,
+                fd: 3,
             },
             EventBody::Connect {
                 dst_ip: "10.0.0.7".parse().unwrap(),
@@ -318,6 +725,8 @@ mod tests {
         ] {
             let ev = sample(body);
             assert_eq!(RawEvent::decode(&ev.encode()).unwrap(), ev);
+            let json = serde_json::to_string(&ev).unwrap();
+            assert_eq!(serde_json::from_str::<RawEvent>(&json).unwrap(), ev);
         }
     }
 
@@ -348,37 +757,74 @@ mod tests {
     fn rejects_malformed_records() {
         assert_eq!(RawEvent::decode(&[0; 10]), Err(DecodeError::Short(10)));
         assert_eq!(RawEvent::decode(&[0; 56]), Err(DecodeError::UnknownKind(0)));
-        let mut b = sample(EventBody::Exec {
-            filename: "/bin/sh".into(),
-        })
-        .encode();
+        let mut b = sample(EventBody::exec("/bin/sh")).encode();
         b.pop();
         assert_eq!(
             RawEvent::decode(&b),
             Err(DecodeError::BadLength {
                 kind: KIND_EXEC,
-                expected: 312,
-                got: 311
+                expected: 1416,
+                got: 1415
             })
         );
     }
 
     #[test]
     fn handles_unterminated_and_invalid_utf8() {
-        let mut b = sample(EventBody::Exec {
-            filename: "x".into(),
-        })
-        .encode();
+        let mut b = sample(EventBody::exec("x")).encode();
         b[40..56].fill(b'a');
         b[56] = 0xff;
         let ev = RawEvent::decode(&b).unwrap();
         assert_eq!(ev.comm, "a".repeat(16));
+        assert_eq!(ev.body, EventBody::exec("\u{fffd}"));
+    }
+
+    #[test]
+    fn decodes_args() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(decode_args(b"", false), (vec![], false));
         assert_eq!(
-            ev.body,
-            EventBody::Exec {
-                filename: "\u{fffd}".into()
-            }
+            decode_args(b"sh\0-c\0id -u\0", false),
+            (s(&["sh", "-c", "id -u"]), false)
         );
+        assert_eq!(decode_args(b"a\0\0b\0", false), (s(&["a", "", "b"]), false));
+        assert_eq!(decode_args(b"\0", false), (s(&[""]), false));
+        assert_eq!(
+            decode_args(b"a\0\xff\xfe\0", false),
+            (s(&["a", "\u{fffd}\u{fffd}"]), false)
+        );
+        assert_eq!(decode_args(b"a\0bc", true), (s(&["a", "bc"]), true));
+        let many = b"x\0".repeat(MAX_ARGS + 1);
+        assert_eq!(decode_args(&many, false), (s(&["x"; MAX_ARGS]), true));
+        assert!(!decode_args(&many[2..], false).1);
+    }
+
+    #[test]
+    fn long_args_are_cut_on_encode() {
+        let ev = sample(EventBody::Exec {
+            filename: "/bin/x".into(),
+            args: vec!["y".repeat(ARGS_LEN * 2)],
+            args_truncated: false,
+            unlinked_exe: None,
+        });
+        let EventBody::Exec {
+            args,
+            args_truncated,
+            ..
+        } = RawEvent::decode(&ev.encode()).unwrap().body
+        else {
+            unreachable!()
+        };
+        assert!(args_truncated);
+        assert_eq!(args[0].len(), ARGS_LEN);
+    }
+
+    #[test]
+    fn old_exec_records_still_parse() {
+        let old = r#"{"type":"exec","filename":"/bin/sh"}"#;
+        let b: EventBody = serde_json::from_str(old).unwrap();
+        assert_eq!(b, EventBody::exec("/bin/sh"));
+        assert_eq!(serde_json::to_string(&b).unwrap(), old);
     }
 
     #[test]

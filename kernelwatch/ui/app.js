@@ -11,7 +11,8 @@ function el(tag, cls, ...kids) {
 const SEV = ['low', 'medium', 'high', 'critical'];
 const rank = (s) => SEV.indexOf(s);
 const sevCls = (s) => (rank(s) < 0 ? '' : 'sev-' + s);
-const TYPES = ['', 'exec', 'open', 'connect'];
+const TYPES = ['', 'exec', 'open', 'connect', 'other'];
+const group = (t) => (TYPES.includes(t) ? t : 'other');
 const COLORS = ['#e8b04b', '#9cc2ae', '#d9a58c', '#ff6b5e'];
 const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
 
@@ -26,7 +27,17 @@ const where = (e) => {
 };
 const nsOf = (e) => e.workload.namespace || '(' + e.workload.scope + ')';
 const keyOf = (e) => nsOf(e) + '/' + where(e);
-const target = (e) => (e.type === 'connect' ? (e.dst_ip.includes(':') ? '[' + e.dst_ip + ']' : e.dst_ip) + ':' + e.dst_port : e.filename);
+function target(e) {
+  switch (e.type) {
+    case 'connect': return (e.dst_ip.includes(':') ? '[' + e.dst_ip + ']' : e.dst_ip) + ':' + e.dst_port;
+    case 'exec': return (e.args?.length ? e.args.join(' ') : e.filename) + (e.args_truncated ? ' …' : '') + (e.unlinked_exe != null ? ' (unlinked: ' + e.unlinked_exe + ')' : '');
+    case 'cred': return [e.syscall, ...['uid', 'euid', 'gid', 'egid', 'caps'].filter((k) => e['old_' + k] !== e['new_' + k]).map((k) => k + ' ' + e['old_' + k] + '→' + e['new_' + k])].join(' ');
+    case 'ptrace': return e.request + ' pid ' + e.target_pid + (e.target_comm ? ' (' + e.target_comm + ')' : '') + (e.success ? '' : ' denied');
+    case 'module': return e.success ? 'loaded ' + e.module : 'load failed' + (e.module ? ': ' + e.module : '');
+    case 'memfd': return e.name + ' fd ' + e.fd;
+    default: return e.filename;
+  }
+}
 const sevOfRule = (id) => S.stats?.rules.find((r) => r.id === id)?.severity || S.alerts.find((a) => a.alert.rule_id === id)?.alert.severity || 'high';
 const worst = (rules) => rules.map(sevOfRule).sort((a, b) => rank(b) - rank(a))[0] || '';
 
@@ -126,7 +137,7 @@ function renderAlerts() {
     const li = el('li', 'al ' + sevCls(a.severity) + (it.seq > S.fresh ? ' fresh' : ''),
       el('div', 'al-top', el('span', 'tag', a.severity + (a.suppressed ? ' +' + a.suppressed : '')), el('time', '', clock(a.time))),
       el('div', 'al-rule', a.rule_id),
-      el('div', 'al-what', el('b', '', e.process.comm), ' ' + ({ exec: 'ran', open: 'opened', connect: '→' }[e.type] || '') + ' ', el('b', '', target(e))),
+      el('div', 'al-what', el('b', '', e.process.comm), ' ' + ({ exec: 'ran', open: 'opened', connect: '→' }[e.type] || e.type) + ' ', el('b', '', target(e))),
       el('div', 'al-where', keyOf(e) + ' · pid ' + e.process.pid),
       el('div', 'chips', ...a.mitre.map(chip)));
     li.dataset.seq = it.seq;
@@ -153,9 +164,9 @@ function fillOptions() {
 }
 function match(it) {
   const e = it.event, f = S.f;
-  return (!f.type || e.type === f.type) && (!f.ns || nsOf(e) === f.ns) && (!f.pod || keyOf(e) === f.pod)
+  return (!f.type || group(e.type) === f.type) && (!f.ns || nsOf(e) === f.ns) && (!f.pod || keyOf(e) === f.pod)
     && (!f.rule || (f.rule === '*' ? it.rules.length > 0 : it.rules.includes(f.rule)))
-    && (!f.text || (e.process.comm + ' ' + target(e) + ' ' + keyOf(e) + ' ' + e.process.pid).toLowerCase().includes(f.text));
+    && (!f.text || (e.process.comm + ' ' + target(e) + ' ' + (e.filename || '') + ' ' + keyOf(e) + ' ' + e.process.pid).toLowerCase().includes(f.text));
 }
 function renderEvents() {
   const rows = S.events.filter(match);
@@ -205,7 +216,7 @@ function openDetail({ title, kicker, sev, desc, mitre, e, raw }) {
   $('d-kicker').textContent = kicker; $('d-title').textContent = title; $('d-desc').textContent = desc; $('d-desc').hidden = !desc;
   $('d-chips').replaceChildren(...mitre.map(chip));
   const p = e.process, w = e.workload;
-  const fields = [['time', e.time], ['event', e.type], ['target', target(e)], ['process', `${p.comm}  pid ${p.pid}  ppid ${p.ppid}  uid ${p.uid}`], ['workload', keyOf(e)], ['container', w.container], ['cgroup', w.cgroup_path || w.cgroup_id]];
+  const fields = [['time', e.time], ['event', e.type], ['target', e.type === 'exec' ? e.filename : target(e)], ['args', e.args?.length ? e.args.map((a) => JSON.stringify(a)).join(' ') + (e.args_truncated ? ' (truncated)' : '') : null], ['unlinked', e.unlinked_exe], ['process', `${p.comm}  pid ${p.pid}  ppid ${p.ppid}  uid ${p.uid}`], ['workload', keyOf(e)], ['container', w.container], ['cgroup', w.cgroup_path || w.cgroup_id]];
   $('d-fields').replaceChildren(...fields.filter((f) => f[1] != null).flatMap(([k, v]) => [el('dt', '', k), el('dd', '', String(v))]));
   $('d-json').replaceChildren(...highlight(json));
   $('detail').showModal(); $('detail').scrollTop = 0;
@@ -305,7 +316,7 @@ document.addEventListener('keydown', (e) => {
   else if (k === '/') { e.preventDefault(); $('f-text').focus(); }
   else if (k === '?') $('help').showModal();
   else if (k === 'x') clearFilters();
-  else if (k === 't') { S.f.type = TYPES[(TYPES.indexOf(S.f.type) + 1) % 4]; applyFilters(); }
+  else if (k === 't') { S.f.type = TYPES[(TYPES.indexOf(S.f.type) + 1) % TYPES.length]; applyFilters(); }
   else if (k === 'j' || k === 'k') {
     const items = [...$('alert-list').children]; if (!items.length) return;
     const i = items.indexOf(t.closest?.('.al'));

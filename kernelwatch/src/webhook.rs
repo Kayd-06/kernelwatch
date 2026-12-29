@@ -1,6 +1,8 @@
 //! Non-blocking HTTP webhook sink for alerts.
 
-use crate::{engine::Alert, event::EventBody};
+use crate::engine::Alert;
+#[cfg(test)]
+use crate::event::EventBody;
 use anyhow::{Result, anyhow, bail};
 use bytes::Bytes;
 use http::{Request, Uri, header};
@@ -107,13 +109,12 @@ pub fn payload(alert: &Alert, format: Format) -> Bytes {
                     format!("container {}", &c[..c.len().min(12)])
                 }),
             };
-            let what = match &alert.event.body {
-                EventBody::Exec { filename } => format!("exec {filename}"),
-                EventBody::Open { filename, .. } => format!("open {filename}"),
-                EventBody::Connect { dst_ip, dst_port } => {
-                    format!("connect {}", std::net::SocketAddr::new(*dst_ip, *dst_port))
-                }
-            };
+            let body = &alert.event.body;
+            let what = format!(
+                "{} {}",
+                crate::rules::EventType::of(body).as_str(),
+                body.summary()
+            );
             let mut text = format!(
                 "*[{}] {}* ({})\n{}\n`{}` by `{}` (pid {}) in `{}`",
                 alert.severity.as_str().to_uppercase(),
@@ -432,9 +433,7 @@ mod tests {
     #[test]
     fn slack_format_escapes() {
         let mut a = alert();
-        a.event.body = EventBody::Exec {
-            filename: "/tmp/<!channel>".into(),
-        };
+        a.event.body = EventBody::exec("/tmp/<!channel>");
         let v: serde_json::Value = serde_json::from_slice(&payload(&a, Format::Slack)).unwrap();
         let text = v["text"].as_str().unwrap();
         assert!(text.contains("[MEDIUM] shell-in-container") && text.contains("shop/web-7d9f"));

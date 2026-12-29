@@ -52,15 +52,7 @@ fn synthetic(n: usize) -> RuleSet {
 
 fn bench(c: &mut Criterion) {
     let miss = [
-        (
-            "exec",
-            event(
-                "nginx",
-                EventBody::Exec {
-                    filename: "/usr/sbin/nginx".into(),
-                },
-            ),
-        ),
+        ("exec", event("nginx", EventBody::exec("/usr/sbin/nginx"))),
         (
             "open",
             event(
@@ -87,7 +79,7 @@ fn bench(c: &mut Criterion) {
     for (name, e) in &miss {
         let mut engine = Engine::new(RuleSet::builtin());
         assert!(engine.evaluate(e, 0).is_empty());
-        g.bench_with_input(BenchmarkId::new("default-12", name), e, |b, e| {
+        g.bench_with_input(BenchmarkId::new("default", name), e, |b, e| {
             b.iter(|| engine.evaluate(black_box(e), 0))
         });
         for n in [100, 1000] {
@@ -109,11 +101,30 @@ fn bench(c: &mut Criterion) {
     );
     let mut engine = Engine::new(RuleSet::builtin());
     let mut t = 0u64;
-    g.bench_function("default-12/hit", |b| {
+    g.bench_function("default/hit", |b| {
         b.iter(|| {
             t += 61_000_000_000;
             engine.evaluate(black_box(&hit), t)
         })
+    });
+    let shell = event(
+        "bash",
+        EventBody::Exec {
+            filename: "/bin/bash".into(),
+            args: [
+                "bash",
+                "-c",
+                "curl -s http://api/health | grep -q ok && echo ready",
+            ]
+            .map(String::from)
+            .to_vec(),
+            args_truncated: false,
+            unlinked_exe: None,
+        },
+    );
+    let mut engine = Engine::new(RuleSet::builtin());
+    g.bench_function("default/shell-args", |b| {
+        b.iter(|| engine.evaluate(black_box(&shell), 0))
     });
     g.finish();
 }

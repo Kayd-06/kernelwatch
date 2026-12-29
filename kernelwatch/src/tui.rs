@@ -74,12 +74,7 @@ fn workload(e: &Event) -> String {
 }
 
 fn target(e: &Event) -> String {
-    match &e.body {
-        EventBody::Exec { filename } | EventBody::Open { filename, .. } => clean(filename),
-        EventBody::Connect { dst_ip, dst_port } => {
-            std::net::SocketAddr::new(*dst_ip, *dst_port).to_string()
-        }
-    }
+    clean(&e.body.summary())
 }
 
 pub enum Msg {
@@ -434,12 +429,8 @@ impl App {
                 Span::raw(clean(&v)),
             ])
         };
-        let kind = match a.event.body {
-            EventBody::Exec { .. } => "exec",
-            EventBody::Open { .. } => "open",
-            EventBody::Connect { .. } => "connect",
-        };
-        let lines = vec![
+        let kind = crate::rules::EventType::of(&a.event.body).as_str();
+        let mut lines = vec![
             Line::from(clean(&a.description)).add_modifier(Modifier::BOLD),
             Line::default(),
             field("severity", a.severity.as_str().into()),
@@ -469,6 +460,12 @@ impl App {
             ),
             field("repeated", a.suppressed.to_string()),
         ];
+        if let EventBody::Exec { filename, args, .. } = &a.event.body
+            && !args.is_empty()
+        {
+            lines[5] = field(kind, filename.clone());
+            lines.insert(6, field("args", target(&a.event)));
+        }
         let w = area.width.saturating_sub(4).min(84);
         let h = area.height.min(16);
         let r = Rect::new(
@@ -745,6 +742,23 @@ mod tests {
         snapshot(&a, 10, 3);
         snapshot(&App::default(), 40, 10);
         assert_eq!(clean("a\x1b[2Jb"), "a?[2Jb");
+    }
+
+    #[test]
+    fn shows_args_in_detail() {
+        let mut a = app();
+        let mut e = crate::rules::tests::exec("/bin/bash");
+        e.body = EventBody::Exec {
+            filename: "/bin/bash".into(),
+            args: vec!["bash".into(), "-i".into(), "\x1b[2J".into()],
+            args_truncated: true,
+            unlinked_exe: None,
+        };
+        assert_eq!(target(&e), "bash -i ?[2J …");
+        a.alerts.iter_mut().for_each(|x| x.alert.event = e.clone());
+        a.detail = true;
+        let s = snapshot(&a, 120, 30);
+        assert!(s.contains("args") && s.contains("bash -i ?[2J"), "{s}");
     }
 
     #[test]
