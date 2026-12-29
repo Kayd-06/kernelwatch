@@ -48,9 +48,19 @@ pub fn replay(
 pub fn replay_with(
     input: impl BufRead,
     filter: Option<&PathFilter>,
+    sink: impl FnMut(Event, u64) -> Result<()>,
+) -> Result<u64> {
+    replay_into(input, filter, PodIndex::default(), sink)
+}
+
+/// Like [`replay_with`], recording pods in the given index.
+pub fn replay_into(
+    input: impl BufRead,
+    filter: Option<&PathFilter>,
+    pods: PodIndex,
     mut sink: impl FnMut(Event, u64) -> Result<()>,
 ) -> Result<u64> {
-    let mut pipeline = Pipeline::new(CgroupIndex::fixed(), PodIndex::default(), 0);
+    let mut pipeline = Pipeline::new(CgroupIndex::fixed(), pods, 0);
     let mut emitted = 0;
     for (n, line) in input.lines().enumerate() {
         let line = line?;

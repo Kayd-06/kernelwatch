@@ -1,6 +1,7 @@
 use anyhow::{Context, Result};
-use clap::{Parser, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use kernelwatch::{
+    api::{self, Hub},
     cgroup::CgroupIndex,
     engine::Engine,
     event::Scope,
@@ -10,8 +11,9 @@ use kernelwatch::{
     metrics::{self, Metrics},
     pipeline::{Pipeline, emit},
     probe::{Probes, epoch_offset_ns, monotonic_ns},
-    replay::{Record, replay_with},
+    replay::{Record, replay_into},
     rules::RuleSet,
+    tui,
     webhook::{self, Webhook},
 };
 use std::{
@@ -49,6 +51,9 @@ enum Output {
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+
     /// Replay recorded events from FILE instead of attaching probes.
     #[arg(long, value_name = "FILE")]
     replay: Option<PathBuf>,
@@ -101,14 +106,114 @@ struct Cli {
     #[arg(long, value_name = "ADDR", default_value = ":9090")]
     metrics_addr: String,
 
+    /// Address for the read-only dashboard and API. Defaults to 127.0.0.1:9091
+    /// in live mode and off in replay. With --replay, keeps serving until stopped.
+    #[arg(long, value_name = "ADDR")]
+    ui_addr: Option<String>,
+
+    /// Pace a dashboard replay at this multiple of recorded speed. 0 is instant.
+    #[arg(
+        long,
+        value_name = "FACTOR",
+        default_value_t = 0.0,
+        requires = "replay"
+    )]
+    replay_speed: f64,
+
     /// Also write raw events to FILE in the replay format.
     #[arg(long, value_name = "FILE", conflicts_with = "replay")]
     record: Option<PathBuf>,
 }
 
+#[derive(Subcommand)]
+enum Command {
+    /// Open the terminal dashboard.
+    Tui(TuiArgs),
+}
+
+#[derive(Args)]
+struct TuiArgs {
+    /// Dashboard address of a running agent.
+    #[arg(long, default_value = api::DEFAULT_ADDR, conflicts_with = "replay")]
+    connect: String,
+    /// Inspect a replay file instead of connecting to an agent.
+    #[arg(long, value_name = "FILE")]
+    replay: Option<PathBuf>,
+    /// YAML detection rules for --replay.
+    #[arg(long, value_name = "FILE", requires = "replay")]
+    rules: Option<PathBuf>,
+    /// Print a single frame of WIDTHxHEIGHT as text and exit.
+    #[arg(long, value_name = "WxH", value_parser = parse_size)]
+    snapshot: Option<(u16, u16)>,
+}
+
+fn parse_size(s: &str) -> Result<(u16, u16), String> {
+    let (w, h) = s.split_once('x').ok_or("expected WIDTHxHEIGHT")?;
+    let n = |v: &str| {
+        v.parse::<u16>()
+            .ok()
+            .filter(|n| (1..=1000).contains(n))
+            .ok_or("size must be 1..1000")
+    };
+    Ok((n(w)?, n(h)?))
+}
+
+async fn run_tui(args: TuiArgs) -> Result<()> {
+    let mut app = tui::App::default();
+    let addr = match &args.replay {
+        Some(path) => {
+            tui::load_replay(&mut app, path, load_rules(args.rules.as_deref())?.0)?;
+            None
+        }
+        None => Some(tui::normalize_addr(&args.connect)),
+    };
+    if let Some((w, h)) = args.snapshot {
+        if let Some(addr) = &addr {
+            tui::fetch_into(&mut app, addr).await?;
+        }
+        print!("{}", tui::snapshot(&app, w, h));
+        return Ok(());
+    }
+    tui::run(app, addr).await
+}
+
+/// Starts the dashboard server if one is configured.
+async fn start_ui<W: Write>(cli: &Cli, sink: &mut Sink<'_, W>) -> Result<()> {
+    let replay = cli.replay.is_some();
+    let (addr, explicit) = match cli.ui_addr.as_deref() {
+        Some("") => return Ok(()),
+        Some(a) => (a, true),
+        None if replay => return Ok(()),
+        None => (api::DEFAULT_ADDR, false),
+    };
+    let addr = metrics::parse_addr(addr).map_err(anyhow::Error::msg)?;
+    let listener = match tokio::net::TcpListener::bind(addr).await {
+        Ok(l) => l,
+        Err(e) if !explicit => {
+            tracing::warn!(%addr, "dashboard disabled: {e}");
+            return Ok(());
+        }
+        Err(e) => return Err(e).with_context(|| format!("bind dashboard address {addr}")),
+    };
+    if !addr.ip().is_loopback() {
+        tracing::warn!(%addr, "dashboard is reachable from the network and has no authentication");
+    }
+    let hub = Arc::new(Hub::new(sink.metrics.clone(), node_name(cli), replay));
+    if let Some(e) = &sink.engine {
+        hub.set_rules(e);
+    }
+    tracing::info!(addr = %listener.local_addr()?, "serving dashboard");
+    tokio::spawn(api::serve(listener, hub.clone()));
+    sink.hub = Some(hub);
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    if let Some(Command::Tui(args)) = cli.command.take() {
+        return run_tui(args).await;
+    }
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()),
@@ -163,20 +268,53 @@ async fn main() -> Result<()> {
         hook,
         alerts: 0,
         metrics: Arc::default(),
+        hub: None,
     };
+    anyhow::ensure!(
+        cli.replay_speed.is_finite() && cli.replay_speed >= 0.0,
+        "--replay-speed must be 0 or more"
+    );
 
     let result = match &cli.replay {
         Some(path) => {
             let input = File::open(path).with_context(|| format!("open {}", path.display()))?;
             let filter = (!cli.watch_paths.is_empty()).then_some(&filter);
-            replay_with(BufReader::new(input), filter, |e, now| {
-                Ok(sink.handle(&e, now)?)
+            let pods = PodIndex::default();
+            sink.metrics = Arc::new(Metrics::new(pods.clone(), None));
+            start_ui(&cli, &mut sink).await?;
+            let speed = if sink.hub.is_some() {
+                cli.replay_speed
+            } else {
+                0.0
+            };
+            let mut prev: Option<u64> = None;
+            let result = tokio::task::block_in_place(|| {
+                replay_into(BufReader::new(input), filter, pods, |e, now| {
+                    if speed > 0.0
+                        && let Some(p) = prev
+                    {
+                        let gap = (now.saturating_sub(p) as f64 / 1e9 / speed).min(5.0);
+                        sink.out.flush()?;
+                        std::thread::sleep(Duration::from_secs_f64(gap));
+                    }
+                    prev = Some(now);
+                    Ok(sink.handle(&e, now)?)
+                })
             })
             .and_then(|n| {
                 sink.out.flush()?;
                 tracing::info!(events = n, alerts = sink.alerts, "replay finished");
                 Ok(())
-            })
+            });
+            if result.is_ok() && sink.hub.is_some() {
+                tracing::info!("dashboard still available; press Ctrl-C to stop");
+                let mut term = signal(SignalKind::terminate())?;
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = term.recv() => {}
+                }
+            }
+            result
         }
         None => live(&cli, &filter, source, &mut sink).await,
     };
@@ -236,6 +374,7 @@ struct Sink<'a, W: Write> {
     hook: Option<Webhook>,
     alerts: u64,
     metrics: Arc<Metrics>,
+    hub: Option<Arc<Hub>>,
 }
 
 impl<W: Write> Sink<'_, W> {
@@ -244,10 +383,14 @@ impl<W: Write> Sink<'_, W> {
         if self.output != Output::Alerts {
             emit(self.out, event)?;
         }
-        let Some(engine) = self.engine.as_mut() else {
-            return Ok(());
+        let alerts = match self.engine.as_mut() {
+            Some(engine) => engine.evaluate(event, now_ns),
+            None => Vec::new(),
         };
-        for alert in engine.evaluate(event, now_ns) {
+        if let Some(hub) = &self.hub {
+            hub.record(event, &alerts, now_ns);
+        }
+        for alert in alerts {
             serde_json::to_writer(&mut *self.out, &alert)?;
             self.out.write_all(b"\n")?;
             self.alerts += 1;
@@ -266,6 +409,7 @@ fn reload(
     probes: &mut Probes,
     engine: &mut Engine,
     metrics: &Metrics,
+    hub: Option<&Hub>,
 ) {
     let Some(path) = cli.rules.as_deref() else {
         return;
@@ -279,6 +423,9 @@ fn reload(
         tracing::info!(rules = rules.rules.len(), "detection rules reloaded");
         engine.replace(rules);
         metrics.set_rules(engine);
+        if let Some(hub) = hub {
+            hub.set_rules(engine);
+        }
         anyhow::Ok(())
     })();
     if let Err(e) = result {
@@ -337,6 +484,7 @@ async fn live(
         tracing::info!(%addr, "serving /metrics and /healthz");
         tokio::spawn(metrics::serve(listener, sink.metrics.clone()));
     }
+    start_ui(cli, sink).await?;
     if cli.kube != KubeMode::Off {
         let node = node_name(cli);
         match watch_node(&node, pods.clone(), Duration::from_secs(10)).await {
@@ -377,7 +525,7 @@ async fn live(
             _ = sigterm.recv() => break,
             _ = sighup.recv() => {
                 if let Some(engine) = sink.engine.as_mut() {
-                    reload(cli, &mut source, &mut probes, engine, &sink.metrics);
+                    reload(cli, &mut source, &mut probes, engine, &sink.metrics, sink.hub.as_deref());
                 }
                 continue;
             }
@@ -387,7 +535,7 @@ async fn live(
                 if let (Some(path), Some(engine)) = (&cli.rules, sink.engine.as_mut())
                     && std::fs::read_to_string(path).is_ok_and(|t| t != source)
                 {
-                    reload(cli, &mut source, &mut probes, engine, &sink.metrics);
+                    reload(cli, &mut source, &mut probes, engine, &sink.metrics, sink.hub.as_deref());
                 }
                 continue;
             }

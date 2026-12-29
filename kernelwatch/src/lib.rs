@@ -1,6 +1,7 @@
 //! Userspace half of kernelwatch: decodes kernel events, attributes them to
 //! containers and pods, and writes NDJSON.
 
+pub mod api;
 pub mod btf;
 pub mod cgroup;
 pub mod engine;
@@ -12,4 +13,5 @@ pub mod pipeline;
 pub mod probe;
 pub mod replay;
 pub mod rules;
+pub mod tui;
 pub mod webhook;

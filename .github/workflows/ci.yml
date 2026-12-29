@@ -42,6 +42,8 @@ jobs:
           toolchain: ${{ env.RUST_STABLE }}
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --locked
+      - name: Dashboard browser test
+        run: cargo build --locked -p kernelwatch && node hack/ui-test.mjs target/debug/kernelwatch
 
   ebpf:
     name: eBPF build & kernel tests

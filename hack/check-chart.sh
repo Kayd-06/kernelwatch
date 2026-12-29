@@ -28,6 +28,7 @@ has "$out" "id: shell-in-container"
 lacks "$out" "privileged: true"
 lacks "$out" "SYS_ADMIN"
 lacks "$out" "kind: ServiceMonitor"
+has "$out" "--ui-addr=127.0.0.1:9091"
 
 out=$(helm template kernelwatch "$chart" "${all[@]}" --set 'rules.disabledRules={read-shadow}')
 has "$out" "kind: ServiceMonitor"
@@ -36,7 +37,8 @@ has "$out" "KERNELWATCH_WEBHOOK_SECRET"
 has "$out" "id: e2e-custom-rule"
 lacks "$out" "id: read-shadow"
 
-out=$(helm template kernelwatch "$chart" --set agent.output=events --set security.privileged=true)
+out=$(helm template kernelwatch "$chart" --set agent.output=events --set security.privileged=true --set dashboard.enabled=false)
+has "$out" "- --ui-addr="
 has "$out" "privileged: true"
 lacks "$out" "kind: ConfigMap"
 

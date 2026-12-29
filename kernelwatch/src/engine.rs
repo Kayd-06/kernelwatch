@@ -84,6 +84,12 @@ impl Engine {
             .collect()
     }
 
+    pub fn rules(&self) -> impl Iterator<Item = &Rule> {
+        [&self.exec, &self.open, &self.connect]
+            .into_iter()
+            .flatten()
+    }
+
     /// Swaps in new rules. Dedup state for surviving rule ids is kept.
     pub fn replace(&mut self, rules: RuleSet) {
         self.exec.clear();

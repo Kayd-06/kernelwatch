@@ -1,0 +1,26 @@
+ kernelwatch  replay node-a  rules 12  pods 0  dropped 3  connected
+ Alerts 3 ────────────────────────────────────────────────────────   Events/s ────────────────────────────────
+▌HIGH     crypto-mining-port  00:00:00                              exec                                  ██
+          curl 203.0.113.9:3333 in shop/web-7d9f                    2                                     ██
+ HIGH     read-shadow  00:00:00                                     open                                    █
+          cat /etc/shadow in shop/web-7d9f                          1                                       █
+ MEDIUM   shell-in-container  00:00:00                              connect                                  █
+          bash /bin/bash in shop/web-7d9f                           1                                        █
+
+                                                                     Top pods ────────────────────────────────
+                                                                    workload                        evts  hits
+                                                                    shop/web-7d9f                   4     3
+
+
+
+
+
+                                                                     Rule hits ───────────────────────────────
+                                                                    read-shadow                          1
+                                                                    crypto-mining-port                   1
+                                                                    shell-in-container                   1
+                                                                    namespace-escape-tool                0
+                                                                    shell-outbound-connection            0
+                                                                    netcat-in-container                  0
+                                                                    service-account-token-read           0
+ j/k move  enter detail  / filter  p pause  esc back  q quit

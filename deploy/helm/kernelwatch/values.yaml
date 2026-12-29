@@ -37,6 +37,13 @@ webhook:
   # Key holding the HMAC-SHA256 signing secret. Empty disables signing.
   hmacKey: ""
 
+# Read-only web dashboard and API. It has no authentication, so it listens on
+# the pod's loopback interface. Reach it with kubectl port-forward.
+dashboard:
+  enabled: true
+  bindAddress: 127.0.0.1
+  port: 9091
+
 metrics:
   port: 9090
   serviceMonitor:

@@ -11,6 +11,11 @@ Inspect metrics:
   kubectl -n {{ .Release.Namespace }} port-forward daemonset/{{ $name }} {{ .Values.metrics.port }}
   curl -s localhost:{{ .Values.metrics.port }}/metrics
 
+{{- if .Values.dashboard.enabled }}
+Open the dashboard of one node's agent:
+  kubectl -n {{ .Release.Namespace }} port-forward daemonset/{{ $name }} {{ .Values.dashboard.port }}
+  then browse http://localhost:{{ .Values.dashboard.port }} or run: kernelwatch tui --connect 127.0.0.1:{{ .Values.dashboard.port }}
+{{ end }}
 The agent needs host PID access and eBPF capabilities, so the namespace must
 allow the "privileged" Pod Security level.
 {{- if .Values.security.privileged }}
