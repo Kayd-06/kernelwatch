@@ -106,7 +106,7 @@ jobs:
           docker rm "$cid"
           KERNELWATCH_BIN=/tmp/kernelwatch hack/check-chart.sh
       - run: KERNELWATCH_REQUIRE_LSM=1 hack/e2e-kind.sh kernelwatch:dev
-      - run: examples/kind-demo/run.sh --no-wait --image kernelwatch:dev
+      - run: KERNELWATCH_REQUIRE_LSM=1 examples/kind-demo/run.sh --no-wait --image kernelwatch:dev
 
   arm64:
     name: arm64 image & kernel tests

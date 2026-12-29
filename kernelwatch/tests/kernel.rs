@@ -924,7 +924,31 @@ fn connect_helper() {
     let Ok(addr) = std::env::var("KW_CONNECT") else {
         return;
     };
-    match TcpStream::connect(addr) {
+    let res = if let Some(a) = addr.strip_prefix("unspec:") {
+        // A TCP connect whose sockaddr claims AF_UNSPEC.
+        let a: std::net::SocketAddrV4 = a.parse().unwrap();
+        // SAFETY: plain socket calls on a valid sockaddr.
+        unsafe {
+            let fd = libc::socket(libc::AF_INET, libc::SOCK_STREAM, 0);
+            let mut sa: libc::sockaddr_in = std::mem::zeroed();
+            sa.sin_family = libc::AF_UNSPEC as u16;
+            sa.sin_port = a.port().to_be();
+            sa.sin_addr.s_addr = u32::from_ne_bytes(a.ip().octets());
+            let rc = libc::connect(
+                fd,
+                (&raw const sa).cast(),
+                size_of::<libc::sockaddr_in>() as u32,
+            );
+            if rc == 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        }
+    } else {
+        TcpStream::connect(addr).map(drop)
+    };
+    match res {
         Ok(_) => std::process::exit(0),
         Err(e) if e.raw_os_error() == Some(libc::EPERM) => std::process::exit(42),
         Err(e) => panic!("{e}"),
@@ -986,6 +1010,15 @@ async fn lsm_blocks_connect() {
         42
     );
     assert_eq!(child_connect(&format!("127.0.0.1:{}", port(&c))), 0);
+    assert_eq!(child_connect(&format!("unspec:127.0.0.1:{}", port(&c))), 0);
+    for t in [
+        format!("unspec:127.0.0.1:{}", port(&a)),
+        format!("0.0.0.0:{}", port(&a)),
+        format!("[::ffff:0.0.0.0]:{}", port(&a)),
+        format!("[::]:{}", port(&b)),
+    ] {
+        assert_eq!(child_connect(&t), 42, "{t}");
+    }
     let seen = decisions(&mut probes, 3).await;
     assert!(is_connect(&seen[0].1, a.local_addr().unwrap()));
     assert!(is_connect(&seen[1].1, b.local_addr().unwrap()));

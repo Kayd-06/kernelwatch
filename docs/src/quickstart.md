@@ -82,6 +82,8 @@ From a checkout, with Docker, kind, kubectl, Helm and curl installed:
 examples/kind-demo/run.sh
 ```
 
+Where BPF LSM is active, the demo ends by showing two attempts blocked in a second pod.
+
 ## Run on a single host
 
 Download a release archive from [GitHub Releases](https://github.com/Kayd-06/kernelwatch/releases), or build from source.

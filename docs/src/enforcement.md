@@ -60,6 +60,8 @@ rules:
 | `exec` | `bprm_check_security` | The resolved path of the file being executed |
 | `connect` | `socket_connect` | Destination address and port of any IPv4 or IPv6 socket, including UDP |
 
+Connect matching follows what the kernel does with the address: IPv4-mapped IPv6 addresses count as IPv4, a TCP connect that claims `AF_UNSPEC` counts as IPv4, and `0.0.0.0` and `::` also match rules for loopback. The alert shows the address as given.
+
 Because the path is resolved by the kernel, relative paths, `..` segments and symlinks lead to the same decision. The hook sits below the syscall layer, so it also sees `openat2`. Write rules with the resolved path: `/usr/bin/nc` rather than `/bin/nc` on systems where `/bin` is a symlink, and `/run/secrets/...` rather than `/var/run/secrets/...`.
 
 ## What the kernel can evaluate

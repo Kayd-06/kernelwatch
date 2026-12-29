@@ -34,6 +34,10 @@ The demo image has no tool that can call `memfd_create` or `ptrace`, so those pr
 
 The script prints a summary and exits non-zero if any expected alert is missing.
 
+## Enforcement
+
+If `/sys/kernel/security/lsm` lists `bpf`, the demo also starts a second pod in the `vault` namespace and installs kernelwatch with the two `block` rules in `enforce-values.yaml`. They apply only to that namespace. After the summary, the same token read (through a symlink) and mining connection are tried there and denied by the kernel. On other kernels this part is skipped.
+
 ## Options
 
 | Flag | Effect |

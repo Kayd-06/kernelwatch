@@ -106,9 +106,6 @@ jobs:
           sbom: true
           provenance: mode=max
           cache-from: type=gha
-        env:
-          # The release job publishes every artifact, so keep the build record out.
-          DOCKER_BUILD_RECORD_UPLOAD: false
       - name: Sign and verify image
         if: env.PUBLISH == 'true'
         env:

@@ -323,14 +323,24 @@ impl Policy {
                         }
                 }),
             EventBody::Connect { dst_ip, dst_port } => {
-                let key = net_key(&ipnet::IpNet::from(dst_ip.to_canonical()));
-                let m = self.config.any_net
-                    | self
-                        .nets
+                let lookup = |ip: std::net::IpAddr| {
+                    let key = net_key(&ipnet::IpNet::from(ip));
+                    self.nets
                         .iter()
                         .filter(|(k, _)| covers(k, &key))
                         .max_by_key(|(k, _)| k.0)
-                        .map_or(0, |(_, v)| *v);
+                        .map_or(0, |(_, v)| *v)
+                };
+                let ip = dst_ip.to_canonical();
+                let mut m = self.config.any_net | lookup(ip);
+                // The kernel sends connections to the unspecified address to loopback.
+                if ip.is_unspecified() {
+                    m |= lookup(if ip.is_ipv4() {
+                        std::net::Ipv4Addr::LOCALHOST.into()
+                    } else {
+                        std::net::Ipv6Addr::LOCALHOST.into()
+                    });
+                }
                 m & (self.config.any_port
                     | self.ports.get(&u32::from(*dst_port)).copied().unwrap_or(0))
             }
@@ -449,6 +459,17 @@ mod tests {
         assert_eq!(id("10.1.0.1", 80).as_deref(), Some("b"));
         assert_eq!(id("2001:db8::1", 80).as_deref(), Some("b"));
         assert_eq!(id("192.0.2.1", 3333).as_deref(), Some("c"));
+
+        let rs = set(&rule(
+            "lo",
+            "connect",
+            "block",
+            "{field: dst_ip, cidr: [127.0.0.0/8, '::1/128']}",
+        ));
+        let p = Policy::compile(&rs.rules, Mode::Enforce, false);
+        for ip in ["0.0.0.0", "::", "::ffff:0.0.0.0"] {
+            assert!(decide(&rs, &p, &conn(ip, 80)).is_some(), "{ip}");
+        }
     }
 
     #[test]

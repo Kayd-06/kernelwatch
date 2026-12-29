@@ -65,5 +65,9 @@ if [ -n "${KERNELWATCH_BIN:-}" ]; then
   helm template kernelwatch "$chart" "${all[@]}" -s templates/configmap.yaml |
     sed -n '/rules.yaml: |/,$p' | tail -n +2 | sed 's/^    //' >"$tmp"
   "$KERNELWATCH_BIN" --rules "$tmp" --validate-rules
+  helm template kernelwatch "$chart" -f examples/kind-demo/enforce-values.yaml -s templates/configmap.yaml |
+    sed -n '/rules.yaml: |/,$p' | tail -n +2 | sed 's/^    //' >"$tmp"
+  out=$("$KERNELWATCH_BIN" --rules "$tmp" --validate-rules 2>&1)
+  lacks "$out" "cannot be enforced"
 fi
 echo "chart checks passed"

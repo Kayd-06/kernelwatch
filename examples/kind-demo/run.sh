@@ -188,11 +188,21 @@ if ! reachable; then
   [ "$up" = true ] || die "ClusterIP services are still unreachable"
 fi
 
+ENFORCE=false
+VALUES=()
+if grep -qw bpf /sys/kernel/security/lsm 2>/dev/null; then
+  ENFORCE=true
+  VALUES=(-f "$DIR/enforce-values.yaml")
+  kc delete namespace vault --ignore-not-found --wait=true >/dev/null
+  kc apply -f "$DIR/vault.yaml" >/dev/null
+  kc -n vault rollout status deployment/ledger --timeout=120s >/dev/null
+fi
+
 log "Installing kernelwatch"
 helm --kube-context "$CTX" upgrade --install kernelwatch "$ROOT/deploy/helm/kernelwatch" \
   --namespace "$NS" --create-namespace \
   --set image.repository="${IMAGE%:*}" --set image.tag="${IMAGE##*:}" \
-  --set-string podAnnotations.demo-run="$RANDOM" >/dev/null
+  "${VALUES[@]}" --set-string podAnnotations.demo-run="$RANDOM" >/dev/null
 # helm --wait can return before the DaemonSet has created its pod.
 for _ in $(seq 1 30); do
   [ -n "$(kc -n "$NS" get pods -l app.kubernetes.io/name=kernelwatch -o name)" ] && break
@@ -268,6 +278,46 @@ printf '  %-30s %-9s %-17s %s\n' RULE SEVERITY "ATT&CK" RESULT
 printf '  %s\n' "${ROWS[@]}"
 printf '\n%d of %d expected alerts fired in %ds.\n' "$((STEP - FAILED))" "$STEP" "$SECONDS"
 [ "$FAILED" = 0 ] || exit 1
+
+if [ "$ENFORCE" = true ]; then
+  VAULT=$(kc -n vault get pods -l app=ledger -o jsonpath='{.items[0].metadata.name}')
+  bx() { kc -n vault exec "$VAULT" -- "$@"; }
+  kc -n "$NS" logs daemonset/kernelwatch >"$WORK/agent.log"
+  grep -q "BPF LSM enforcement enabled" "$WORK/agent.log" || die "enforcement did not start"
+  printf '\n%sThe same moves against %s, where enforcement is on%s\n' "$A" "$VAULT" "$Z"
+  bx ln -s /var/run/secrets/kubernetes.io/serviceaccount/token /tmp/notes
+  blocked_alert() {
+    kc -n "$NS" logs daemonset/kernelwatch 2>/dev/null | grep -F "\"rule_id\":\"$1\"" | grep -F '"blocked":true' | tail -n 1 || true
+  }
+  guard() {
+    local title=$1 rule=$2 story=$3 alert="" out=""
+    shift 3
+    printf '\n%s%s%s\n' "$B" "$title" "$Z"
+    note "$story"
+    note "\$ $*"
+    # A new container comes into scope shortly after it starts, so allow a few tries.
+    for _ in $(seq 1 10); do
+      bx "$@" >/dev/null 2>"$WORK/err" || true
+      out=$(head -n 1 "$WORK/err")
+      sleep 0.5
+      alert=$(blocked_alert "$rule")
+      [ -n "$alert" ] && break
+    done
+    [ -n "$alert" ] || die "$rule did not block"
+    [ -z "$out" ] || note "$out"
+    ok "$rule  BLOCKED"
+    note "$(field description "$alert") (pod: $VAULT)"
+  }
+  guard "Credential theft, denied" demo-block-token "They hide the token behind a symlink. The kernel checks the real path." \
+    cat /tmp/notes
+  guard "Cryptomining, denied" demo-block-mining "They reach for the mining pool port again." \
+    curl -sS -m 2 -o /dev/null "http://$NODE_IP:3333/"
+  printf '\n2 of 2 attempts were blocked.\n'
+else
+  [ -z "${KERNELWATCH_REQUIRE_LSM:-}" ] || die "BPF LSM required"
+  printf '\n'
+  note "Skipping the enforcement part: this kernel has no active BPF LSM."
+fi
 
 kubectl --context "$CTX" -n "$NS" port-forward daemonset/kernelwatch "$UI_PORT:9091" >"$WORK/pf.log" 2>&1 &
 PF_PID=$!

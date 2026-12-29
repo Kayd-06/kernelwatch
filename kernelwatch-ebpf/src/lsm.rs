@@ -13,6 +13,7 @@ use aya_ebpf::{
 
 const EPERM: i32 = 1;
 const SIGKILL: u32 = 9;
+const SOCK_STREAM: u16 = 1;
 const ENAMETOOLONG: i64 = 36;
 const BUF: usize = 4096;
 
@@ -281,9 +282,12 @@ pub fn lsm_socket_connect(ctx: LsmContext) -> i32 {
     let mut v4 = true;
     let mut out_family = AF_INET;
     if sk_family == AF_INET {
-        // AF_UNSPEC on a UDP connect is a disconnect.
+        // AF_UNSPEC disconnects a datagram socket, but TCP accepts it as AF_INET.
         if family == 0 {
-            return 0;
+            let kind: u16 = rd(sock, cfg.socket_type_off);
+            if kind != SOCK_STREAM {
+                return 0;
+            }
         }
         addr[..4].copy_from_slice(&raw[4..8]);
         reported = addr;
@@ -308,14 +312,22 @@ pub fn lsm_socket_connect(ctx: LsmContext) -> i32 {
             addr = reported;
         }
     }
-    let key = Key::new(
-        160,
-        NetKey {
-            family: [if v4 { 4 } else { 6 }, 0, 0, 0],
-            addr,
-        },
-    );
-    let mut m = (ENF_NET.get(&key).copied().unwrap_or(0) | cfg.any_net) & mask;
+    let family = [if v4 { 4 } else { 6 }, 0, 0, 0];
+    let key = Key::new(160, NetKey { family, addr });
+    let mut m = ENF_NET.get(&key).copied().unwrap_or(0) | cfg.any_net;
+    // The kernel sends connections to the unspecified address to loopback.
+    if addr == [0; 16] {
+        let mut lo = [0u8; 16];
+        if v4 {
+            lo[0] = 127;
+            lo[3] = 1;
+        } else {
+            lo[15] = 1;
+        }
+        let key = Key::new(160, NetKey { family, addr: lo });
+        m |= ENF_NET.get(&key).copied().unwrap_or(0);
+    }
+    m &= mask;
     if m == 0 {
         return 0;
     }

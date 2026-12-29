@@ -467,6 +467,7 @@ impl Probes {
             agent_pid: std::process::id(),
             file_flags_off: btf.offset_of("file", "f_flags")?,
             socket_sk_off: btf.offset_of("socket", "sk")?,
+            socket_type_off: btf.offset_of("socket", "type")?,
             sock_family_off: btf.offset_of("sock", "__sk_common")?
                 + btf.offset_of("sock_common", "skc_family")?,
             ..EnforceConfig::default()
@@ -579,6 +580,7 @@ impl Probes {
             file_flags_off: st.base.file_flags_off,
             socket_sk_off: st.base.socket_sk_off,
             sock_family_off: st.base.sock_family_off,
+            socket_type_off: st.base.socket_type_off,
             ..policy.config
         };
         self.set_cgroups(cgroups)?;

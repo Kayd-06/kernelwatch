@@ -10,10 +10,7 @@ All notable changes to kernelwatch are recorded here. The format follows [Keep a
 - `action: alert | block | kill` on rules, `--enforce`, `--enforce-dry-run` and the `enforcement` chart values.
 - `action` and `blocked` on alerts, shown in the dashboard and terminal UI.
 - `cgroup_path` rule field and enforcement metrics.
-
-### Fixed
-
-- Releases no longer include the Docker build record.
+- An enforcement part in the kind demo.
 
 ## [0.1.0] - 2026-12-30
 

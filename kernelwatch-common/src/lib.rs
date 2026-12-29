@@ -268,6 +268,7 @@ pub struct EnforceConfig {
     pub sock_family_off: u32,
     /// Connect entries that match any port.
     pub any_port: u32,
+    pub socket_type_off: u32,
 }
 
 /// Value of a path trie node.
@@ -305,7 +306,7 @@ pub struct EnforceEvent {
     pub filename: [u8; PATH_LEN],
 }
 
-const _: () = assert!(size_of::<EnforceConfig>() == 56);
+const _: () = assert!(size_of::<EnforceConfig>() == 60);
 const _: () = assert!(size_of::<EnforceEvent>() == 352);
 
 /// Why a path prefix cannot be installed in the filter map.

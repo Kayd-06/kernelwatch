@@ -12,7 +12,7 @@ It traces process execution with arguments, outbound TCP connections, opens of s
 examples/kind-demo/run.sh
 ```
 
-This creates a kind cluster, installs kernelwatch and runs a harmless ten-step intrusion in a test pod, showing each alert as it fires. It then opens the dashboard. You need Docker, kind, kubectl and Helm on Linux. The first run also builds the image, which takes longer. See [the demo guide](examples/kind-demo/README.md).
+This creates a kind cluster, installs kernelwatch and runs a harmless ten-step intrusion in a test pod, showing each alert as it fires. Where BPF LSM is active, it then shows two of those moves being blocked in a second pod. It ends by opening the dashboard. You need Docker, kind, kubectl and Helm on Linux. The first run also builds the image, which takes longer. See [the demo guide](examples/kind-demo/README.md).
 
 Without a cluster, try `cargo run -p kernelwatch -- tui --replay examples/replay/incident.ndjson`.
 
