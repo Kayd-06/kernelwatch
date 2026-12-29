@@ -4,6 +4,16 @@ kernelwatch is an eBPF runtime security agent for Kubernetes, written in Rust wi
 
 It traces process execution, outbound TCP connections and opens of sensitive files, checks them against YAML detection rules, and writes events and alerts as newline-delimited JSON. Alerts can also go to a webhook. A built-in web dashboard and a terminal UI show activity as it happens.
 
+## Two-minute demo
+
+```sh
+examples/kind-demo/run.sh
+```
+
+This creates a kind cluster, installs kernelwatch and runs a harmless seven-step intrusion in a test pod, showing each alert as it fires. It then opens the dashboard. You need Docker, kind, kubectl and Helm on Linux. The first run also builds the image, which takes longer. See [the demo guide](examples/kind-demo/README.md).
+
+Without a cluster, try `cargo run -p kernelwatch -- tui --replay examples/replay/incident.ndjson`.
+
 ## Architecture
 
 ```mermaid
@@ -406,6 +416,22 @@ Set `dashboard.enabled=false` to turn it off. Anyone allowed to port-forward to 
 
 Process names and paths are chosen by the processes being watched. The page inserts them only as text, the API escapes HTML characters in JSON, and the terminal UI strips control characters. Responses carry a strict Content Security Policy with Trusted Types, accept only `GET`, and on loopback reject foreign `Host` headers to block DNS rebinding. Nothing is loaded from outside the binary.
 
+## Performance
+
+Measured on an 8 vCPU KVM guest running Linux 6.12. Values are medians of five runs, with the range in parentheses.
+
+| Measurement | Result |
+| --- | --- |
+| Agent CPU, 1,000 opens/s | 1.3% of one core (1.1–1.3) |
+| Agent CPU, 10,000 opens/s | 5.6% (5.1–6.2) |
+| Agent CPU, 50,000 opens/s | 20.8% (19.2–23.1) |
+| Agent memory (RSS) | about 19 MiB |
+| Events dropped, up to 50,000/s | 0 |
+| Added latency, unwatched `openat` | 0.27 µs (-0.02–0.32) |
+| Added latency, watched `openat` | 1.00 µs (0.40–1.18) |
+
+[docs/benchmarks.md](docs/benchmarks.md) has the method, all results and the caveats.
+
 ## Limitations
 
 - `open` events record the attempt, with the path exactly as the caller passed it. Relative paths, symlinks and `..` segments are not resolved, and `openat2` is not traced. Treat the prefix filter as a volume control, not a security boundary.
@@ -451,8 +477,20 @@ docker buildx imagetools inspect ghcr.io/kayd-06/kernelwatch:0.1.0 --format '{{ 
 
 ## Roadmap
 
-- More probes: command-line arguments, privilege changes and `ptrace`
-- Overhead benchmarks and a one-command `kind` attack demo
+Done:
+
+- eBPF probes with pod attribution
+- YAML detection rules and webhook alerts
+- Helm chart, Prometheus metrics and signed releases
+- Web dashboard and terminal UI
+- Overhead benchmarks and a one-command `kind` demo
+
+Next:
+
+- More probes: command-line arguments, privilege changes, `ptrace` and `openat2`
+- Resolved file paths instead of the raw path passed to `openat`
+- A cluster-wide view that combines agents from every node
+- Faster rule matching for large rule sets
 
 ## License
 
