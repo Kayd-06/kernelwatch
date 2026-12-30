@@ -88,3 +88,18 @@ Unless `--watch-path` is given, `open` events are captured for these prefixes pl
 ## Enforced events
 
 Events attached to an [enforced alert](enforcement.md#alerts) come from the LSM hooks. `filename` is the resolved path, `dfd` is `-100`, and `exec` events carry no arguments.
+
+## Argument redaction
+
+`--redact-args` replaces secret values in captured command-line arguments with `[REDACTED]`. It is off by default. It covers:
+
+- `--password`, `--passwd`, `--pass`, `--token`, `--secret`, `--api-key`, `--api_key` and `--apikey`, both as `--flag=value` and as `--flag value`. Flag names are matched case-insensitively.
+- `KEY=value` arguments whose key is, or contains as a `_` or `-` separated word, `password`, `passwd`, `token`, `secret` or `apikey`, or contains `api_key` or `api-key`, such as `DB_PASSWORD=...` or `GITHUB_TOKEN=...`.
+
+```json
+{"type":"exec","filename":"/usr/bin/mysql","args":["mysql","--password=[REDACTED]","--token","[REDACTED]"]}
+```
+
+Redaction happens after detection, so rules still match the original arguments. It applies to NDJSON on stdout, alerts, webhooks, the dashboard and API, and to `kernelwatch tui --replay FILE --redact-args`. A TUI connected to a running agent shows whatever that agent emits.
+
+`--record` writes raw events before redaction, so recordings keep the original arguments. Protect recording files, and pass `--redact-args` when replaying them if the output will be shared. Redaction is best effort: a secret passed in a form that is not listed, such as a bare positional argument or inside a shell command string, is not hidden, and a secret beyond the 16 arguments or 1024 bytes that are captured is never recorded.

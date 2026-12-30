@@ -12,6 +12,7 @@ use kernelwatch::{
     metrics::{self, Metrics},
     pipeline::{Pipeline, emit},
     probe::{Probes, epoch_offset_ns, monotonic_ns},
+    redact::{redact_alert, redact_body},
     replay::{Record, replay_into},
     rules::{Action, Rule, RuleSet},
     tui,
@@ -137,6 +138,12 @@ struct Cli {
     /// Also write raw events to FILE in the replay format.
     #[arg(long, value_name = "FILE", conflicts_with = "replay")]
     record: Option<PathBuf>,
+
+    /// Replace secret values in command-line arguments with [REDACTED] in
+    /// events, alerts, webhooks and the dashboard. Rules still see the
+    /// original arguments. Recordings written by --record are not redacted.
+    #[arg(long)]
+    redact_args: bool,
 }
 
 #[derive(Subcommand)]
@@ -159,6 +166,9 @@ struct TuiArgs {
     /// Show what enforcement would have done for --replay.
     #[arg(long, requires = "replay")]
     enforce: bool,
+    /// Replace secret values in command-line arguments with [REDACTED].
+    #[arg(long, requires = "replay")]
+    redact_args: bool,
     /// Print a single frame of WIDTHxHEIGHT as text and exit.
     #[arg(long, value_name = "WxH", value_parser = parse_size)]
     snapshot: Option<(u16, u16)>,
@@ -184,7 +194,13 @@ async fn run_tui(args: TuiArgs) -> Result<()> {
             } else {
                 Mode::Off
             };
-            tui::load_replay_with(&mut app, path, load_rules(args.rules.as_deref())?.0, mode)?;
+            tui::load_replay_with(
+                &mut app,
+                path,
+                load_rules(args.rules.as_deref())?.0,
+                mode,
+                args.redact_args,
+            )?;
             None
         }
         None => Some(tui::normalize_addr(&args.connect)),
@@ -312,6 +328,7 @@ async fn main() -> Result<()> {
         alerts: 0,
         metrics: Arc::default(),
         hub: None,
+        redact: cli.redact_args,
     };
     anyhow::ensure!(
         cli.replay_speed.is_finite() && cli.replay_speed >= 0.0,
@@ -418,18 +435,23 @@ struct Sink<'a, W: Write> {
     alerts: u64,
     metrics: Arc<Metrics>,
     hub: Option<Arc<Hub>>,
+    redact: bool,
 }
 
 impl<W: Write> Sink<'_, W> {
     fn handle(&mut self, event: &Event, now_ns: u64) -> io::Result<()> {
         self.metrics.event(&event.body);
-        if self.output != Output::Alerts {
-            emit(self.out, event)?;
-        }
+        // Rules run on the original arguments; only what is shown is redacted.
         let alerts = match self.engine.as_mut() {
             Some(engine) => engine.evaluate(event, now_ns),
             None => Vec::new(),
         };
+        let shown = self.redacted(event);
+        let event = shown.as_ref().unwrap_or(event);
+        let alerts = self.redacted_alerts(alerts);
+        if self.output != Output::Alerts {
+            emit(self.out, event)?;
+        }
         if let Some(hub) = &self.hub {
             hub.record(event, &alerts, now_ns);
         }
@@ -445,19 +467,38 @@ impl<W: Write> Sink<'_, W> {
         now_ns: u64,
     ) -> io::Result<()> {
         self.metrics.event(&event.body);
-        if self.output != Output::Alerts {
-            emit(self.out, event)?;
-        }
         let alerts: Vec<Alert> = self
             .engine
             .as_mut()
             .and_then(|e| e.enforced(id, outcome, event, now_ns))
             .into_iter()
             .collect();
+        let shown = self.redacted(event);
+        let event = shown.as_ref().unwrap_or(event);
+        let alerts = self.redacted_alerts(alerts);
+        if self.output != Output::Alerts {
+            emit(self.out, event)?;
+        }
         if let Some(hub) = &self.hub {
             hub.record(event, &alerts, now_ns);
         }
         self.send(alerts)
+    }
+
+    fn redacted(&self, event: &Event) -> Option<Event> {
+        if !self.redact {
+            return None;
+        }
+        let mut e = event.clone();
+        redact_body(&mut e.body);
+        Some(e)
+    }
+
+    fn redacted_alerts(&self, mut alerts: Vec<Alert>) -> Vec<Alert> {
+        if self.redact {
+            alerts.iter_mut().for_each(redact_alert);
+        }
+        alerts
     }
 
     fn send(&mut self, alerts: Vec<Alert>) -> io::Result<()> {

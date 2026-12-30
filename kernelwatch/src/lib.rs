@@ -13,6 +13,7 @@ pub mod metrics;
 pub mod pipeline;
 pub mod probe;
 pub mod procfs;
+pub mod redact;
 pub mod replay;
 pub mod rules;
 pub mod tui;
