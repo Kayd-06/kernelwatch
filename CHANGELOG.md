@@ -12,6 +12,10 @@ All notable changes to kernelwatch are recorded here. The format follows [Keep a
 - `cgroup_path` rule field and enforcement metrics.
 - An enforcement part in the kind demo.
 
+### Fixed
+
+- Releases publish only the intended assets. The Docker build record is no longer included.
+
 ## [0.1.0] - 2026-12-30
 
 ### Added
