@@ -104,3 +104,18 @@ A `chmod` event is emitted when `chmod` (x86_64 only; arm64 has no such syscall)
 A `setns` event is emitted for every `setns` call, successful or not. `flags` is the namespace type passed to the call, and `namespaces` lists the matching types: `mnt`, `cgroup`, `uts`, `ipc`, `user`, `pid`, `net` and `time`, or `any` when the flags are 0 and the type comes from the fd. Failed calls carry `success: false` and the negative `errno`.
 
 Unlike `namespace-escape-tool`, which matches the process name of `nsenter`, `chroot` or `unshare`, the `container-setns` rule sees the syscall itself, so renaming the tool does not hide it. Container runtimes join namespaces with `setns` while starting containers, so processes whose name starts with `runc`, `containerd`, `crio` or `crun` are excepted.
+
+## Argument redaction
+
+`--redact-args` replaces secret values in captured command-line arguments with `[REDACTED]`. It is off by default. It covers:
+
+- `--password`, `--passwd`, `--pass`, `--token`, `--secret`, `--api-key`, `--api_key` and `--apikey`, both as `--flag=value` and as `--flag value`. Flag names are matched case-insensitively.
+- `KEY=value` arguments whose key is, or contains as a `_` or `-` separated word, `password`, `passwd`, `token`, `secret` or `apikey`, or contains `api_key` or `api-key`, such as `DB_PASSWORD=...` or `GITHUB_TOKEN=...`.
+
+```json
+{"type":"exec","filename":"/usr/bin/mysql","args":["mysql","--password=[REDACTED]","--token","[REDACTED]"]}
+```
+
+Redaction happens after detection, so rules still match the original arguments. It applies to NDJSON on stdout, alerts, webhooks, the dashboard and API, and to `kernelwatch tui --replay FILE --redact-args`. A TUI connected to a running agent shows whatever that agent emits.
+
+`--record` writes raw events before redaction, so recordings keep the original arguments. Protect recording files, and pass `--redact-args` when replaying them if the output will be shared. Redaction is best effort: a secret passed in a form that is not listed, such as a bare positional argument or inside a shell command string, is not hidden, and a secret beyond the 16 arguments or 1024 bytes that are captured is never recorded.

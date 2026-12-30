@@ -173,6 +173,7 @@ sudo KUBECONFIG=$HOME/.kube/config ./target/release/kernelwatch \
 | `--cgroup-root DIR` | cgroup v2 mount point |
 | `--ebpf-object FILE` | Load probes from a file instead of the embedded object |
 | `--record FILE` | Save raw events in the replay format |
+| `--redact-args` | Replace secret values in command-line arguments with `[REDACTED]` in output |
 | `--rules FILE` | YAML detection rules instead of the built-in set |
 | `--validate-rules` | Check `--rules` and exit |
 | `--enforce` | Apply `block` and `kill` actions through BPF LSM. Off by default |
@@ -524,7 +525,7 @@ In a later side-by-side run, argument capture and the newer probes moved CPU at 
 
 - `open` events record the attempt, with the path exactly as the caller passed it. Relative paths, symlinks and `..` segments are not resolved, and `openat2` is not traced. Treat the prefix filter as a volume control, not a security boundary. Enforced rules use the resolved path instead.
 - `connect` events record the attempt, whether or not the handshake completes.
-- Arguments are recorded verbatim, so secrets passed on a command line end up in events, alerts and webhooks. Anything past 16 arguments or 1024 bytes is not seen, and commands typed into an interactive shell are only visible when they start a new process.
+- Arguments are recorded verbatim, so secrets passed on a command line end up in events, alerts and webhooks. `--redact-args` replaces the values of common secret flags and `KEY=value` pairs with `[REDACTED]` in output, but not in `--record` files; see [argument redaction](events.md#argument-redaction). Anything past 16 arguments or 1024 bytes is not seen, and commands typed into an interactive shell are only visible when they start a new process.
 - `cred` events cover the listed syscalls and exec. Changes made by `setfsuid`, `prctl` or a kernel exploit are not seen. libc applies `setuid` to every thread, which produces one event per thread.
 - If a `ptrace` target inside a nested PID namespace cannot be found, `target_pid` stays in the caller's numbering and `target_comm` is absent.
 - `fileless-exec` looks at the binary the kernel loaded. A script stored in a memfd is not flagged, because that binary is the interpreter. `execveat` with `AT_EMPTY_PATH` on an ordinary file is allowed.

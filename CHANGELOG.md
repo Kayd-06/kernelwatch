@@ -14,6 +14,8 @@ All notable changes to kernelwatch are recorded here. The format follows [Keep a
 
 - `kernelwatch tui --connect https://host[:port]` connects to a dashboard over HTTPS (#11).
 
+- `--redact-args` replaces secret values in captured command-line arguments with `[REDACTED]` (#8).
+
 ## [0.2.0] - 2026-12-30
 
 ### Added

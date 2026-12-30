@@ -120,6 +120,7 @@ sudo KUBECONFIG=$HOME/.kube/config ./target/release/kernelwatch \
 | `--cgroup-root DIR` | cgroup v2 mount point |
 | `--ebpf-object FILE` | Load probes from a file instead of the embedded object |
 | `--record FILE` | Save raw events in the replay format |
+| `--redact-args` | Replace secret values in command-line arguments with `[REDACTED]` in output |
 | `--rules FILE` | YAML detection rules instead of the built-in set |
 | `--validate-rules` | Check `--rules` and exit |
 | `--enforce` | Apply `block` and `kill` actions through BPF LSM. Off by default |

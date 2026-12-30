@@ -525,10 +525,16 @@ fn pane(title: String) -> Block<'static> {
 }
 
 pub fn load_replay(app: &mut App, path: &Path, rules: RuleSet) -> Result<()> {
-    load_replay_with(app, path, rules, Mode::Off)
+    load_replay_with(app, path, rules, Mode::Off, false)
 }
 
-pub fn load_replay_with(app: &mut App, path: &Path, rules: RuleSet, mode: Mode) -> Result<()> {
+pub fn load_replay_with(
+    app: &mut App,
+    path: &Path,
+    rules: RuleSet,
+    mode: Mode,
+    redact: bool,
+) -> Result<()> {
     let pods = PodIndex::default();
     let hub = Hub::new(
         Arc::new(Metrics::new(pods.clone(), None)),
@@ -539,7 +545,12 @@ pub fn load_replay_with(app: &mut App, path: &Path, rules: RuleSet, mode: Mode) 
     hub.set_rules(&engine);
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     replay_into(BufReader::new(file), None, pods, |e, now| {
-        let alerts = engine.evaluate(&e, now);
+        let mut alerts = engine.evaluate(&e, now);
+        let mut e = e;
+        if redact {
+            crate::redact::redact_body(&mut e.body);
+            alerts.iter_mut().for_each(crate::redact::redact_alert);
+        }
         hub.record(&e, &alerts, now);
         Ok(())
     })?;
