@@ -1342,7 +1342,7 @@ dependencies = [
 
 [[package]]
 name = "kernelwatch"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "aya",
@@ -1377,11 +1377,11 @@ dependencies = [
 
 [[package]]
 name = "kernelwatch-common"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "kernelwatch-ebpf"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aya-ebpf",
  "kernelwatch-common",
@@ -3069,7 +3069,7 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "xtask"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "zerocopy"

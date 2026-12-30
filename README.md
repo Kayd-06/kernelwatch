@@ -87,7 +87,7 @@ The Helm chart runs kernelwatch as a DaemonSet. It needs cgroup v2 nodes with ke
 
 ```sh
 helm install kernelwatch oci://ghcr.io/kayd-06/charts/kernelwatch \
-  --version 0.2.0 --namespace kernelwatch --create-namespace
+  --version 0.3.0 --namespace kernelwatch --create-namespace
 kubectl -n kernelwatch logs -f daemonset/kernelwatch
 ```
 
@@ -554,9 +554,9 @@ Images, the Helm chart and release checksums are signed with keyless Cosign by t
 ID='^https://github.com/Kayd-06/kernelwatch/\.github/workflows/release\.yml@refs/tags/v.*$'
 ISSUER=https://token.actions.githubusercontent.com
 
-cosign verify ghcr.io/kayd-06/kernelwatch:0.2.0 \
+cosign verify ghcr.io/kayd-06/kernelwatch:0.3.0 \
   --certificate-identity-regexp "$ID" --certificate-oidc-issuer "$ISSUER"
-cosign verify ghcr.io/kayd-06/charts/kernelwatch:0.2.0 \
+cosign verify ghcr.io/kayd-06/charts/kernelwatch:0.3.0 \
   --certificate-identity-regexp "$ID" --certificate-oidc-issuer "$ISSUER"
 
 # Release binaries (cosign v2)
@@ -565,8 +565,8 @@ cosign verify-blob checksums.txt --signature checksums.txt.sig --certificate che
 sha256sum -c --ignore-missing checksums.txt
 
 # Build provenance and SBOM
-gh attestation verify oci://ghcr.io/kayd-06/kernelwatch:0.2.0 --repo Kayd-06/kernelwatch
-docker buildx imagetools inspect ghcr.io/kayd-06/kernelwatch:0.2.0 --format '{{ json .SBOM }}'
+gh attestation verify oci://ghcr.io/kayd-06/kernelwatch:0.3.0 --repo Kayd-06/kernelwatch
+docker buildx imagetools inspect ghcr.io/kayd-06/kernelwatch:0.3.0 --format '{{ json .SBOM }}'
 ```
 
 ## Roadmap
