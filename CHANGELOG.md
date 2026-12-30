@@ -4,6 +4,8 @@ All notable changes to kernelwatch are recorded here. The format follows [Keep a
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-30
+
 ### Added
 
 - Opt-in enforcement with BPF LSM hooks on `file_open`, `bprm_check_security` and `socket_connect`.
@@ -44,5 +46,6 @@ All notable changes to kernelwatch are recorded here. The format follows [Keep a
 
 - `shell-outbound-connection` is now medium severity. `reverse-shell` covers known command-line patterns (#6).
 
-[Unreleased]: https://github.com/Kayd-06/kernelwatch/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/Kayd-06/kernelwatch/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/Kayd-06/kernelwatch/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Kayd-06/kernelwatch/releases/tag/v0.1.0
