@@ -8,7 +8,7 @@ use kube::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, RwLock},
     time::Duration,
 };
@@ -22,6 +22,9 @@ pub struct PodInfo {
     /// Container id (without the `containerd://` scheme) to container name.
     #[serde(default)]
     pub containers: HashMap<String, String>,
+    /// Pod labels used to evaluate KernelwatchPolicy label selectors.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
 }
 
 impl PodInfo {
@@ -47,11 +50,13 @@ impl PodInfo {
                 }
             }
         }
+        let labels = pod.metadata.labels.clone().unwrap_or_default();
         Some(Self {
             uid,
             name: pod.name_any(),
             namespace: pod.namespace()?,
             containers,
+            labels,
         })
     }
 }
@@ -101,6 +106,15 @@ impl PodIndex {
 
     pub fn get(&self, uid: &str) -> Option<PodInfo> {
         self.0.read().unwrap().pods.get(uid).cloned()
+    }
+
+    pub fn labels(&self, uid: &str) -> Option<BTreeMap<String, String>> {
+        self.0
+            .read()
+            .unwrap()
+            .pods
+            .get(uid)
+            .map(|p| p.labels.clone())
     }
 
     pub fn len(&self) -> usize {

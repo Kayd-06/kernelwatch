@@ -3,6 +3,7 @@
 use crate::{
     enforce::{Mode, Outcome, Policy},
     event::{Event, EventBody},
+    kube::PodIndex,
     rules::{Ctx, EventType, Rule, RuleSet, Severity},
 };
 use serde::{Deserialize, Serialize};
@@ -55,6 +56,8 @@ pub struct Engine {
     policy: Option<Policy>,
     /// Decide kernel rules here, for replay.
     simulate: bool,
+    /// Pod index used to look up labels for policy selectors.
+    pods: PodIndex,
 }
 
 fn target(b: &EventBody) -> String {
@@ -76,6 +79,7 @@ impl Engine {
             suppressed_total: 0,
             policy: None,
             simulate: false,
+            pods: PodIndex::default(),
         };
         e.replace(rules);
         e
@@ -85,6 +89,11 @@ impl Engine {
     pub fn with_proc_fallback(mut self) -> Self {
         self.proc_fallback = true;
         self
+    }
+
+    /// Attach a PodIndex so rules from label-scoped policies can match pod labels.
+    pub fn set_pods(&mut self, pods: PodIndex) {
+        self.pods = pods;
     }
 
     pub fn rule_labels(&self) -> Vec<(String, &'static str)> {
@@ -135,20 +144,35 @@ impl Engine {
         }
         self.remember(p.pid, &p.comm);
 
+        let t = EventType::of(&event.body) as usize;
+        let need_labels = self.rules[t]
+            .iter()
+            .any(|r| r.policy_scope.selector.is_some());
+        let pod_labels = if need_labels {
+            event
+                .workload
+                .pod_uid
+                .as_deref()
+                .and_then(|u| self.pods.labels(u))
+        } else {
+            None
+        };
         let mut alerts = Vec::new();
         if self.simulate
             && let Some(policy) = &self.policy
         {
             let rules: Vec<&Rule> = self.rules().collect();
-            if let Some((id, outcome)) = policy.decide(&rules, event) {
+            if let Some((id, outcome)) =
+                policy.decide_with_labels(&rules, event, pod_labels.as_ref())
+            {
                 let id = id.to_owned();
                 alerts.extend(self.enforced(&id, outcome, event, now_ns));
             }
         }
-        let t = EventType::of(&event.body) as usize;
         let ctx = Ctx {
             event,
             parent_comm: parent.as_deref(),
+            pod_labels: pod_labels.as_ref(),
         };
         for i in 0..self.rules[t].len() {
             let r = &self.rules[t][i];

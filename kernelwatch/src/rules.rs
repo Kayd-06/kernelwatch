@@ -1,12 +1,20 @@
 //! YAML detection rules: parsing, validation and compilation.
 
-use crate::event::{Event, EventBody, Scope};
+use crate::event::{Event, EventBody, Scope, Workload};
 use globset::{GlobBuilder, GlobMatcher};
 use ipnet::IpNet;
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::LabelSelector;
 use regex::{Regex, RegexBuilder};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{borrow::Cow, collections::HashSet, net::IpAddr, path::Path, time::Duration};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashSet},
+    net::IpAddr,
+    path::Path,
+    time::Duration,
+};
 
 pub const DEFAULT_RULES: &str = include_str!("../rules/default.yaml");
 pub const DEFAULT_DEDUP: Duration = Duration::from_secs(60);
@@ -23,7 +31,9 @@ pub enum RuleError {
     Rule { id: String, msg: String },
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     Low,
@@ -44,7 +54,7 @@ impl Severity {
 }
 
 /// What a rule asks for when it matches.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum Action {
     #[default]
@@ -63,7 +73,7 @@ impl Action {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum EventType {
     Exec,
@@ -128,22 +138,22 @@ struct RawFile {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawRule {
-    id: String,
-    description: String,
-    severity: Severity,
+pub struct RawRule {
+    pub id: String,
+    pub description: String,
+    pub severity: Severity,
     #[serde(rename = "type")]
-    event_type: EventType,
+    pub event_type: EventType,
     #[serde(default)]
-    mitre: Vec<String>,
+    pub mitre: Vec<String>,
     #[serde(default = "yes")]
-    enabled: bool,
-    dedup_window: Option<String>,
+    pub enabled: bool,
+    pub dedup_window: Option<String>,
     #[serde(rename = "match")]
-    matcher: Value,
-    except: Option<Value>,
+    pub matcher: Value,
+    pub except: Option<Value>,
     #[serde(default)]
-    action: Action,
+    pub action: Action,
 }
 
 fn yes() -> bool {
@@ -154,6 +164,7 @@ fn yes() -> bool {
 pub struct Ctx<'a> {
     pub event: &'a Event,
     pub parent_comm: Option<&'a str>,
+    pub pod_labels: Option<&'a BTreeMap<String, String>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -503,7 +514,7 @@ impl Field {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Op {
     EqStr(String),
     InStr(HashSet<String>),
@@ -520,7 +531,7 @@ enum Op {
     Cidr(Vec<IpNet>),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum Cond {
     All(Vec<Cond>),
     Any(Vec<Cond>),
@@ -791,7 +802,74 @@ fn valid_mitre(tag: &str) -> bool {
     }
 }
 
-#[derive(Debug)]
+/// Additional Kubernetes workload scope attached by a KernelwatchPolicy or
+/// ClusterKernelwatchPolicy.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PolicyScope {
+    /// When set, the rule only matches pods in this namespace.
+    pub namespace: Option<String>,
+    /// When set, the rule only matches pods whose labels satisfy this selector.
+    pub selector: Option<LabelSelector>,
+}
+
+impl PolicyScope {
+    pub fn is_scoped(&self) -> bool {
+        self.namespace.is_some() || self.selector.is_some()
+    }
+
+    pub fn matches(
+        &self,
+        workload: &Workload,
+        pod_labels: Option<&BTreeMap<String, String>>,
+    ) -> bool {
+        if let Some(ns) = &self.namespace
+            && (workload.scope != Scope::Pod || workload.namespace.as_deref() != Some(ns.as_str()))
+        {
+            return false;
+        }
+        if let Some(sel) = &self.selector {
+            if workload.scope != Scope::Pod {
+                return false;
+            }
+            let empty = BTreeMap::new();
+            let labels = pod_labels.unwrap_or(&empty);
+            if !label_selector_matches(sel, labels) {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+/// Evaluates a Kubernetes LabelSelector against a pod's labels.
+pub fn label_selector_matches(sel: &LabelSelector, labels: &BTreeMap<String, String>) -> bool {
+    if let Some(ml) = &sel.match_labels {
+        for (k, v) in ml {
+            if labels.get(k) != Some(v) {
+                return false;
+            }
+        }
+    }
+    if let Some(exprs) = &sel.match_expressions {
+        for expr in exprs {
+            let val = labels.get(&expr.key);
+            let vals = expr.values.as_deref().unwrap_or(&[]);
+            let ok = match expr.operator.as_str() {
+                "In" => val.is_some_and(|v| vals.contains(v)),
+                "NotIn" => val.is_none_or(|v| !vals.contains(v)),
+                "Exists" => val.is_some(),
+                "DoesNotExist" => val.is_none(),
+                _ => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[derive(Clone, Debug)]
 pub struct Rule {
     pub id: String,
     pub description: String,
@@ -800,6 +878,7 @@ pub struct Rule {
     pub mitre: Vec<String>,
     pub dedup_window: Duration,
     pub action: Action,
+    pub policy_scope: PolicyScope,
     matcher: Cond,
     except: Option<Cond>,
 }
@@ -807,6 +886,7 @@ pub struct Rule {
 impl Rule {
     pub fn matches(&self, c: &Ctx) -> bool {
         self.event_type == EventType::of(&c.event.body)
+            && self.policy_scope.matches(&c.event.workload, c.pod_labels)
             && self.matcher.eval(c)
             && !self.except.as_ref().is_some_and(|e| e.eval(c))
     }
@@ -983,8 +1063,11 @@ impl Rule {
             .collect())
     }
 
-    /// True when the rule has workload conditions.
+    /// True when the rule has workload conditions or a Kubernetes policy scope.
     pub fn is_scoped(&self) -> bool {
+        if self.policy_scope.is_scoped() {
+            return true;
+        }
         let mut parts = Vec::new();
         conjuncts(&self.matcher, &mut parts);
         self.except.is_some() || parts.iter().any(|c| c.only_workload())
@@ -992,9 +1075,22 @@ impl Rule {
 
     /// Whether the workload conditions hold for `event`'s workload.
     pub fn applies_to(&self, event: &Event) -> bool {
+        self.applies_to_with_labels(event, None)
+    }
+
+    /// Whether the workload and policy scope conditions hold for `event`'s workload.
+    pub fn applies_to_with_labels(
+        &self,
+        event: &Event,
+        pod_labels: Option<&BTreeMap<String, String>>,
+    ) -> bool {
+        if !self.policy_scope.matches(&event.workload, pod_labels) {
+            return false;
+        }
         let ctx = Ctx {
             event,
             parent_comm: None,
+            pod_labels,
         };
         let mut parts = Vec::new();
         conjuncts(&self.matcher, &mut parts);
@@ -1006,9 +1102,71 @@ impl Rule {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct RuleSet {
     pub rules: Vec<Rule>,
+}
+
+/// Validates and compiles a single raw rule. Returns `Ok(None)` when `enabled: false`.
+pub fn compile_raw_rule(
+    r: RawRule,
+    default_dedup: Duration,
+    id_prefix: Option<&str>,
+    policy_scope: PolicyScope,
+) -> Result<Option<Rule>, RuleError> {
+    let id = r.id.clone();
+    let fail = |msg: String| RuleError::Rule {
+        id: id.clone(),
+        msg,
+    };
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+    {
+        return Err(fail(
+            "id must be non-empty and use only letters, digits, '-', '_' or '.'".into(),
+        ));
+    }
+    if let Some(bad) = r.mitre.iter().find(|t| !valid_mitre(t)) {
+        return Err(fail(format!(
+            "invalid MITRE ATT&CK tag {bad:?} (expected e.g. T1059 or T1059.004)"
+        )));
+    }
+    let t = r.event_type;
+    let matcher = compile_cond(&r.matcher, t, 0).map_err(|e| fail(format!("match: {e}")))?;
+    let except = r
+        .except
+        .as_ref()
+        .map(|e| compile_cond(e, t, 0))
+        .transpose()
+        .map_err(|e| fail(format!("except: {e}")))?;
+    let dedup_window = r
+        .dedup_window
+        .as_deref()
+        .map(parse_duration)
+        .transpose()
+        .map_err(fail)?
+        .unwrap_or(default_dedup);
+    if !r.enabled {
+        return Ok(None);
+    }
+    let full_id = match id_prefix {
+        Some(prefix) => format!("{prefix}/{id}"),
+        None => id,
+    };
+    Ok(Some(Rule {
+        id: full_id,
+        action: r.action,
+        description: r.description,
+        severity: r.severity,
+        event_type: t,
+        mitre: r.mitre,
+        dedup_window,
+        policy_scope,
+        matcher,
+        except,
+    }))
 }
 
 impl RuleSet {
@@ -1052,34 +1210,18 @@ impl RuleSet {
                     "invalid MITRE ATT&CK tag {bad:?} (expected e.g. T1059 or T1059.004)"
                 )));
             }
-            let t = r.event_type;
-            let rule = Rule {
-                matcher: compile_cond(&r.matcher, t, 0).map_err(|e| fail(format!("match: {e}")))?,
-                except: r
-                    .except
-                    .as_ref()
-                    .map(|e| compile_cond(e, t, 0))
-                    .transpose()
-                    .map_err(|e| fail(format!("except: {e}")))?,
-                dedup_window: r
-                    .dedup_window
-                    .as_deref()
-                    .map(parse_duration)
-                    .transpose()
-                    .map_err(fail)?
-                    .unwrap_or(default),
-                id: r.id,
-                action: r.action,
-                description: r.description,
-                severity: r.severity,
-                event_type: t,
-                mitre: r.mitre,
-            };
-            if r.enabled {
+            if let Some(rule) = compile_raw_rule(r, default, None, PolicyScope::default())? {
                 rules.push(rule);
             }
         }
         Ok(Self { rules })
+    }
+
+    /// Combines a base rule set with additional compiled rules (e.g. from CRDs).
+    pub fn merge(base: &Self, extra: Vec<Rule>) -> Self {
+        let mut rules = base.rules.clone();
+        rules.extend(extra);
+        Self { rules }
     }
 
     /// Prefixes the kernel filter needs for the `open` rules, and the ids of
@@ -1156,6 +1298,7 @@ pub(crate) mod tests {
         one(t, m, "").unwrap().rules[0].matches(&Ctx {
             event: e,
             parent_comm: None,
+            pod_labels: None,
         })
     }
 
@@ -1267,11 +1410,13 @@ pub(crate) mod tests {
         let e = exec("/bin/bash");
         assert!(rs.rules[0].matches(&Ctx {
             event: &e,
-            parent_comm: Some("nginx")
+            parent_comm: Some("nginx"),
+            pod_labels: None
         }));
         assert!(!rs.rules[0].matches(&Ctx {
             event: &e,
-            parent_comm: None
+            parent_comm: None,
+            pod_labels: None
         }));
     }
 
@@ -1286,12 +1431,14 @@ pub(crate) mod tests {
         let mut e = exec("/bin/bash");
         assert!(!rs.rules[0].matches(&Ctx {
             event: &e,
-            parent_comm: None
+            parent_comm: None,
+            pod_labels: None
         }));
         e.workload.namespace = Some("other".into());
         assert!(rs.rules[0].matches(&Ctx {
             event: &e,
-            parent_comm: None
+            parent_comm: None,
+            pod_labels: None
         }));
     }
 

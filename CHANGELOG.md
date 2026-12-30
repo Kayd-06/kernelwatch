@@ -6,6 +6,8 @@ All notable changes to kernelwatch are recorded here. The format follows [Keep a
 
 ### Added
 
+- `KernelwatchPolicy` (namespaced, short name `kwp`) and `ClusterKernelwatchPolicy` (cluster-scoped, short name `ckwp`) CRDs in `kernelwatch.kayd.dev/v1alpha1` with OpenAPI and CEL validation, namespace and pod label selector scoping, live watch/merge into the agent, Lease-elected status reporting (`Ready`/`Invalid`, `observedGeneration`, `ruleCount`, `enforcedRuleCount`), and Helm chart integration (`policies.enabled`).
+
 - Probes for `chmod`, `fchmod`, `fchmodat` and `fchmodat2` that report successful calls setting the setuid or setgid bit as `chmod` events, and the `setuid-bit-set` rule (#10).
 
 - A `setns` probe that reports the requested namespace types and whether the call succeeded, and the `container-setns` rule (#12).

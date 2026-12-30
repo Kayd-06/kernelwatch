@@ -119,6 +119,139 @@ pf=$!
 for _ in $(seq 1 20); do curl -sf localhost:19091/api/alerts >"$work/api" && break; sleep 0.5; done
 kill "$pf" || true
 grep -q '"rule_id":"service-account-token-read"' "$work/api"
+
+log "testing KernelwatchPolicy CRD (scoping, live update, delete, invalid status)"
+kc create namespace kw-e2e-other >/dev/null
+kc -n kw-e2e-other run victim --image="$TEST_IMAGE" --image-pull-policy=Never --command -- sleep 3600 >/dev/null
+kc -n kw-e2e-other wait --for=condition=Ready pod/victim --timeout=120s
+
+kc apply -f - <<'EOF'
+apiVersion: kernelwatch.kayd.dev/v1alpha1
+kind: KernelwatchPolicy
+metadata:
+  name: e2e-ns-policy
+  namespace: kw-e2e
+spec:
+  rules:
+    - id: read-os-release
+      description: Pod read /etc/os-release
+      severity: medium
+      type: open
+      dedup_window: "0"
+      match:
+        field: filename
+        equals: /etc/os-release
+EOF
+
+for _ in $(seq 1 30); do
+  ready=$(kc -n kw-e2e get kwp e2e-ns-policy -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)
+  [ "$ready" = "True" ] && break
+  sleep 1
+done
+kc -n kw-e2e get kwp
+[ "$ready" = "True" ] || { echo "e2e-ns-policy not Ready: $ready" >&2; kc -n kw-e2e get kwp e2e-ns-policy -o yaml; exit 1; }
+
+# Give the agent a moment to finish installing the updated path filter.
+sleep 1
+kc -n kw-e2e exec victim -- cat /etc/os-release >/dev/null
+kc -n kw-e2e-other exec victim -- cat /etc/os-release >/dev/null
+
+found=0
+for _ in $(seq 1 20); do
+  kc -n "$NS" logs daemonset/kernelwatch | grep '"rule_id":"kw-e2e/e2e-ns-policy/read-os-release"' >"$work/crd_alerts" || true
+  if grep -q '"namespace":"kw-e2e"' "$work/crd_alerts"; then
+    found=1
+    break
+  fi
+  sleep 1
+done
+cat "$work/crd_alerts"
+[ "$found" -eq 1 ] || { echo "missing alert for namespaced KernelwatchPolicy in kw-e2e" >&2; exit 1; }
+if grep -q '"namespace":"kw-e2e-other"' "$work/crd_alerts"; then
+  echo "namespaced KernelwatchPolicy leaked into kw-e2e-other" >&2; exit 1
+fi
+
+# Live update: switch rule to /etc/protocols
+kc apply -f - <<'EOF'
+apiVersion: kernelwatch.kayd.dev/v1alpha1
+kind: KernelwatchPolicy
+metadata:
+  name: e2e-ns-policy
+  namespace: kw-e2e
+spec:
+  rules:
+    - id: read-protocols
+      description: Pod read /etc/protocols
+      severity: medium
+      type: open
+      dedup_window: "0"
+      match:
+        field: filename
+        equals: /etc/protocols
+EOF
+
+for _ in $(seq 1 30); do
+  obs=$(kc -n kw-e2e get kwp e2e-ns-policy -o jsonpath='{.status.observedGeneration}' 2>/dev/null || true)
+  [ "$obs" = "2" ] && break
+  sleep 1
+done
+[ "$obs" = "2" ] || { echo "expected observedGeneration=2 after update, got $obs" >&2; exit 1; }
+sleep 1
+kc -n kw-e2e exec victim -- cat /etc/protocols >/dev/null
+found=0
+for _ in $(seq 1 20); do
+  if kc -n "$NS" logs daemonset/kernelwatch | grep -q '"rule_id":"kw-e2e/e2e-ns-policy/read-protocols"'; then
+    found=1
+    break
+  fi
+  sleep 1
+done
+[ "$found" -eq 1 ] || { echo "updated KernelwatchPolicy rule did not fire" >&2; exit 1; }
+
+# Live delete: deleting the policy stops alerts
+kc -n kw-e2e delete kwp e2e-ns-policy >/dev/null
+for _ in $(seq 1 20); do
+  if kc get --raw "/api/v1/namespaces/$NS/pods/$pod:9090/proxy/metrics" | grep -q '^kernelwatch_rules_loaded 23$'; then
+    break
+  fi
+  sleep 1
+done
+before_del=$(kc -n "$NS" logs daemonset/kernelwatch | grep -c '"rule_id":"kw-e2e/e2e-ns-policy/read-protocols"' || true)
+kc -n kw-e2e exec victim -- cat /etc/protocols >/dev/null
+sleep 2
+after_del=$(kc -n "$NS" logs daemonset/kernelwatch | grep -c '"rule_id":"kw-e2e/e2e-ns-policy/read-protocols"' || true)
+[ "$before_del" -eq "$after_del" ] || { echo "deleted policy still fired ($before_del -> $after_del)" >&2; exit 1; }
+
+# Invalid policy: passes CRD schema (match is free-form) but fails rule compiler
+kc apply -f - <<'EOF'
+apiVersion: kernelwatch.kayd.dev/v1alpha1
+kind: KernelwatchPolicy
+metadata:
+  name: e2e-invalid-policy
+  namespace: kw-e2e
+spec:
+  rules:
+    - id: broken-field
+      description: Uses an unknown match field
+      severity: low
+      type: open
+      match:
+        field: does_not_exist
+        equals: foo
+EOF
+
+for _ in $(seq 1 30); do
+  inv=$(kc -n kw-e2e get kwp e2e-invalid-policy -o jsonpath='{.status.conditions[?(@.type=="Invalid")].status}' 2>/dev/null || true)
+  [ "$inv" = "True" ] && break
+  sleep 1
+done
+kc -n kw-e2e get kwp
+[ "$inv" = "True" ] || { echo "expected Invalid=True on bad policy, got: $inv" >&2; kc -n kw-e2e get kwp e2e-invalid-policy -o yaml; exit 1; }
+ready_bad=$(kc -n kw-e2e get kwp e2e-invalid-policy -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}')
+[ "$ready_bad" = "False" ] || { echo "expected Ready=False on bad policy, got: $ready_bad" >&2; exit 1; }
+kc -n kw-e2e delete kwp e2e-invalid-policy >/dev/null
+log "KernelwatchPolicy alert, update, delete and invalid-status checks passed"
+
 log "enabling enforcement"
 kc -n kw-e2e exec victim -- sh -c 'ln -s /etc/hostname /tmp/link; cp /bin/busybox /tmp/blocked-tool'
 helm --kube-context "kind-$CLUSTER" upgrade kernelwatch deploy/helm/kernelwatch \
@@ -153,6 +286,48 @@ if grep -qw bpf /sys/kernel/security/lsm 2>/dev/null; then
   done
   cat "$work/blocked"
   [ -z "$missing" ] || { echo "missing blocked alerts:$missing" >&2; exit 1; }
+
+  log "testing KernelwatchPolicy enforcement (namespaced block)"
+  kc apply -f - <<'EOF'
+apiVersion: kernelwatch.kayd.dev/v1alpha1
+kind: KernelwatchPolicy
+metadata:
+  name: e2e-block-policy
+  namespace: kw-e2e
+spec:
+  rules:
+    - id: block-protocols
+      description: Block /etc/protocols in kw-e2e only
+      severity: high
+      type: open
+      action: block
+      dedup_window: "0"
+      match:
+        field: filename
+        equals: /etc/protocols
+EOF
+  for _ in $(seq 1 30); do
+    enf=$(kc -n kw-e2e get kwp e2e-block-policy -o jsonpath='{.status.enforcedRuleCount}' 2>/dev/null || true)
+    [ "$enf" = "1" ] && break
+    sleep 1
+  done
+  kc -n kw-e2e get kwp
+  [ "$enf" = "1" ] || { echo "expected enforcedRuleCount=1, got: $enf" >&2; kc -n kw-e2e get kwp e2e-block-policy -o yaml; exit 1; }
+  sleep 1
+  denied 'cat /etc/protocols'
+  # Identical pod in kw-e2e-other must NOT be blocked.
+  kc -n kw-e2e-other exec victim -- cat /etc/protocols >/dev/null
+  found=0
+  for _ in $(seq 1 20); do
+    if kc -n "$NS" logs daemonset/kernelwatch | grep '"blocked":true' | grep -q '"rule_id":"kw-e2e/e2e-block-policy/block-protocols"'; then
+      found=1
+      break
+    fi
+    sleep 1
+  done
+  [ "$found" -eq 1 ] || { echo "missing blocked alert for e2e-block-policy" >&2; exit 1; }
+  kc -n kw-e2e delete kwp e2e-block-policy >/dev/null
+  log "KernelwatchPolicy enforcement checks passed"
   log "enforcement checks passed"
 else
   [ -z "${KERNELWATCH_REQUIRE_LSM:-}" ] || { echo "BPF LSM required" >&2; exit 1; }

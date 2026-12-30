@@ -74,6 +74,17 @@ Rules are stored in a ConfigMap. After `helm upgrade` changes them, running agen
 
 See [values.yaml](https://github.com/Kayd-06/kernelwatch/blob/main/deploy/helm/kernelwatch/values.yaml) for every option.
 
+## Apply a KernelwatchPolicy
+
+The Helm chart installs the `KernelwatchPolicy` and `ClusterKernelwatchPolicy` CRDs automatically. Apply a namespace-scoped policy with `kubectl`:
+
+```sh
+kubectl apply -f examples/policies/namespace-policy.yaml
+kubectl -n payments get kwp
+```
+
+See [Policies (CRD)](policies.md) for scoping, status reporting and enforcement details.
+
 ## Try the demo
 
 From a checkout, with Docker, kind, kubectl, Helm and curl installed:
