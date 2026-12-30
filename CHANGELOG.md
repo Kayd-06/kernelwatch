@@ -4,6 +4,14 @@ All notable changes to kernelwatch are recorded here. The format follows [Keep a
 
 ## [Unreleased]
 
+### Added
+
+- Opt-in enforcement with BPF LSM hooks on `file_open`, `bprm_check_security` and `socket_connect`.
+- `action: alert | block | kill` on rules, `--enforce`, `--enforce-dry-run` and the `enforcement` chart values.
+- `action` and `blocked` on alerts, shown in the dashboard and terminal UI.
+- `cgroup_path` rule field and enforcement metrics.
+- An enforcement part in the kind demo.
+
 ### Fixed
 
 - Releases publish only the intended assets. The Docker build record is no longer included.

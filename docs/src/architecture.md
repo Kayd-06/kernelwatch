@@ -78,3 +78,7 @@ sequenceDiagram
 ```
 
 The ring buffer holds 4 MiB. When it is full the probes drop events and count them in `kernelwatch_events_dropped_total`.
+
+## Enforcement
+
+With `--enforce`, three BPF LSM programs share the ring buffer with the tracepoints. They decide from tables the agent writes into kernel maps. See [Enforcement](enforcement.md).

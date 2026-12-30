@@ -31,6 +31,7 @@ rules:
 | `severity` | yes | `low`, `medium`, `high` or `critical` |
 | `type` | yes | `exec`, `open`, `connect`, `cred`, `ptrace`, `module` or `memfd` |
 | `match` | yes | Condition that triggers the rule |
+| `action` | no | `alert` (default), `block` or `kill`. See [Enforcement](enforcement.md) |
 | `except` | no | Condition that suppresses the rule |
 | `mitre` | no | List of ATT&CK ids such as `T1059` or `T1059.004` |
 | `enabled` | no | Default `true` |
@@ -42,7 +43,7 @@ Durations use `ms`, `s`, `m` or `h`. `0` disables deduplication. Unknown keys ar
 
 | Type | Fields |
 | --- | --- |
-| all | `comm`, `parent_comm`, `uid`, `namespace`, `pod`, `container`, `scope` (`host`, `container`, `pod`) |
+| all | `comm`, `parent_comm`, `uid`, `namespace`, `pod`, `container`, `scope` (`host`, `container`, `pod`), `cgroup_path` |
 | `exec` | `filename`, `args`, `cmdline`, `args_truncated` (bool), `unlinked_exe` |
 | `open` | `filename`, `access` (`read` or `write`) |
 | `connect` | `dst_ip`, `dst_port` |

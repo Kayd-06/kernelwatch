@@ -98,6 +98,9 @@ pub struct RuleStat {
     #[serde(rename = "type")]
     pub event_type: String,
     pub mitre: Vec<String>,
+    /// The action the rule asks for.
+    #[serde(default)]
+    pub action: crate::rules::Action,
     pub hits: u64,
 }
 
@@ -219,6 +222,7 @@ impl Hub {
                 severity: r.severity,
                 event_type: r.event_type.as_str().into(),
                 mitre: r.mitre.clone(),
+                action: r.action,
                 hits: 0,
             })
             .collect();

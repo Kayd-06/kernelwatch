@@ -119,4 +119,44 @@ pf=$!
 for _ in $(seq 1 20); do curl -sf localhost:19091/api/alerts >"$work/api" && break; sleep 0.5; done
 kill "$pf" || true
 grep -q '"rule_id":"service-account-token-read"' "$work/api"
+log "enabling enforcement"
+kc -n kw-e2e exec victim -- sh -c 'ln -s /etc/hostname /tmp/link; cp /bin/busybox /tmp/blocked-tool'
+helm --kube-context "kind-$CLUSTER" upgrade kernelwatch deploy/helm/kernelwatch \
+  --namespace "$NS" \
+  --set image.repository="${IMAGE%:*}" --set image.tag="${IMAGE##*:}" \
+  -f hack/e2e-enforce-values.yaml >/dev/null
+sleep 3
+kc -n "$NS" rollout status daemonset/kernelwatch --timeout=180s
+kc -n "$NS" logs daemonset/kernelwatch | grep -i enforce || true
+if grep -qw bpf /sys/kernel/security/lsm 2>/dev/null; then
+  kc -n "$NS" logs daemonset/kernelwatch | grep -q "BPF LSM enforcement enabled"
+  denied() {
+    local out
+    if out=$(kc -n kw-e2e exec victim -- sh -c "$1" 2>&1); then echo "not denied: $1" >&2; exit 1; fi
+    echo "$1 -> $out"
+  }
+  denied 'cat /etc/hostname'
+  denied 'cat /tmp/link'
+  denied '/tmp/blocked-tool true'
+  denied 'curl -sS -m 3 -o /dev/null http://192.0.2.1:4444/'
+  rc=0; kc -n kw-e2e exec victim -- cat /etc/group >/dev/null 2>&1 || rc=$?
+  [ "$rc" -eq 137 ] || { echo "expected SIGKILL (137), got $rc" >&2; exit 1; }
+  kc -n kw-e2e exec victim -- cat /etc/hosts >/dev/null
+  for _ in $(seq 1 20); do
+    kc -n "$NS" logs daemonset/kernelwatch | grep '"blocked":true' >"$work/blocked" || true
+    missing=""
+    for r in e2e-block-open e2e-block-exec e2e-block-connect e2e-kill-open; do
+      grep -q "\"rule_id\":\"$r\"" "$work/blocked" || missing="$missing $r"
+    done
+    [ -z "$missing" ] && break
+    sleep 1
+  done
+  cat "$work/blocked"
+  [ -z "$missing" ] || { echo "missing blocked alerts:$missing" >&2; exit 1; }
+  log "enforcement checks passed"
+else
+  [ -z "${KERNELWATCH_REQUIRE_LSM:-}" ] || { echo "BPF LSM required" >&2; exit 1; }
+  kc -n "$NS" logs daemonset/kernelwatch | grep -q "falling back to alert-only"
+  log "BPF LSM unavailable; fallback checked"
+fi
 log "e2e passed"

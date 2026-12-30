@@ -1,20 +1,24 @@
 //! Loading and attaching the eBPF probes.
 
-use crate::{btf::Btf, filter::PathFilter};
+use crate::{
+    btf::Btf,
+    enforce::{LSM_LIST, Policy, lsm_available},
+    filter::PathFilter,
+};
 use anyhow::{Context, Result, bail, ensure};
 use aya::{
-    Ebpf,
+    Ebpf, EbpfLoader,
     maps::{
-        Array, MapData, PerCpuArray, RingBuf,
+        Array, HashMap, MapData, PerCpuArray, RingBuf,
         lpm_trie::{Key, LpmTrie},
     },
     programs::{
-        TracePoint,
+        Lsm, TracePoint,
         perf_event::{PerfEventConfig, PerfEventGroup, PerfEventScope},
     },
 };
 use kernelwatch_common::*;
-use std::{fs, path::Path};
+use std::{collections::BTreeMap, fs, path::Path};
 use tokio::io::{Interest, unix::AsyncFd};
 
 static EMBEDDED: &[u8] = aya::include_bytes_aligned!(concat!(env!("OUT_DIR"), "/kernelwatch.o"));
@@ -214,6 +218,27 @@ struct ConfigPod(Config);
 // SAFETY: `Config` is a padding-free `#[repr(C)]` struct of `u32`.
 unsafe impl aya::Pod for ConfigPod {}
 
+macro_rules! pod {
+    ($($name:ident($t:ty)),*) => {$(
+        #[repr(transparent)]
+        #[derive(Clone, Copy)]
+        struct $name($t);
+        // SAFETY: the wrapped type is a padding-free `#[repr(C)]` struct of integers.
+        unsafe impl aya::Pod for $name {}
+    )*};
+}
+pod!(
+    EnfConfigPod(EnforceConfig),
+    PathHitPod(PathHit),
+    NetKeyPod(NetKey)
+);
+
+const LSM_HOOKS: [(&str, &str); 3] = [
+    ("lsm_file_open", "file_open"),
+    ("lsm_bprm_check", "bprm_check_security"),
+    ("lsm_socket_connect", "socket_connect"),
+];
+
 /// Resolves struct offsets. Inside a nested PID namespace the probes report
 /// PIDs as that namespace sees them and ignore tasks outside it.
 fn kernel_config(btf: &Btf) -> Result<Config> {
@@ -279,6 +304,29 @@ pub struct Probes {
     prefixes: PathFilter,
     _cpu_coverage: Vec<PerfEventGroup>,
     ebpf: Ebpf,
+    enforce: Option<EnforceState>,
+}
+
+struct EnforceState {
+    base: EnforceConfig,
+    policy: Policy,
+    cgroups: BTreeMap<u64, [u32; 4]>,
+}
+
+fn map_of<'a, T: TryFrom<&'a mut aya::maps::Map, Error = aya::maps::MapError>>(
+    ebpf: &'a mut Ebpf,
+    name: &str,
+) -> Result<T> {
+    Ok(T::try_from(
+        ebpf.map_mut(name)
+            .with_context(|| format!("missing {name} map"))?,
+    )?)
+}
+
+fn path_key(p: &str) -> Key<[u8; ENFORCE_PATH_LEN]> {
+    let mut data = [0u8; ENFORCE_PATH_LEN];
+    data[..p.len()].copy_from_slice(p.as_bytes());
+    Key::new((p.len() * 8) as u32, data)
 }
 
 impl Probes {
@@ -305,7 +353,15 @@ impl Probes {
         let config = ConfigPod(kernel_config(&btf)?);
         tracing::debug!(?config, "kernel config");
 
-        let mut ebpf = Ebpf::load(bytes).context("load eBPF object")?;
+        let file_path = btf
+            .offset_of("file", "f_path")
+            .or_else(|_| btf.offset_of("file", "__f_path"))?;
+        let bprm_file = btf.offset_of("linux_binprm", "file").unwrap_or(0);
+        let mut ebpf = EbpfLoader::new()
+            .override_global("FILE_PATH_OFF", &file_path, false)
+            .override_global("BPRM_FILE_OFF", &bprm_file, false)
+            .load(bytes)
+            .context("load eBPF object")?;
         let mut map: Array<_, ConfigPod> =
             Array::try_from(ebpf.map_mut(MAP_CONFIG).context("missing CONFIG map")?)?;
         map.set(0, &config, 0)?;
@@ -357,6 +413,7 @@ impl Probes {
             prefixes: filter.clone(),
             _cpu_coverage: cpu_coverage,
             ebpf,
+            enforce: None,
         })
     }
 
@@ -385,6 +442,197 @@ impl Probes {
         install_prefixes(&mut self.ebpf, &self.prefixes, filter)?;
         self.prefixes = filter.clone();
         Ok(())
+    }
+
+    /// Attaches the LSM hooks. `lsm_list` is the file listing active LSMs.
+    pub fn enable_enforcement(&mut self, lsm_list: Option<&Path>) -> Result<()> {
+        let list_path = lsm_list.unwrap_or(Path::new(LSM_LIST));
+        let list = fs::read_to_string(list_path).ok();
+        match lsm_available(list.as_deref()) {
+            Some(true) => {}
+            Some(false) => bail!(
+                "BPF LSM is not enabled ({} lists {:?}; add bpf to the lsm= boot parameter)",
+                list_path.display(),
+                list.unwrap_or_default().trim()
+            ),
+            None => tracing::debug!(
+                "{} is unreadable; probing the LSM hooks",
+                list_path.display()
+            ),
+        }
+        let raw = fs::read("/sys/kernel/btf/vmlinux").context("kernel BTF is required")?;
+        let btf = Btf::parse(&raw)?;
+        btf.offset_of("linux_binprm", "file")?;
+        let base = EnforceConfig {
+            agent_pid: std::process::id(),
+            file_flags_off: btf.offset_of("file", "f_flags")?,
+            socket_sk_off: btf.offset_of("socket", "sk")?,
+            socket_type_off: btf.offset_of("socket", "type")?,
+            sock_family_off: btf.offset_of("sock", "__sk_common")?
+                + btf.offset_of("sock_common", "skc_family")?,
+            ..EnforceConfig::default()
+        };
+        let abtf = aya::Btf::from_sys_fs().context("parse kernel BTF")?;
+        // Load all before attaching any, so a failure leaves nothing behind.
+        for (name, hook) in LSM_HOOKS {
+            let prog: &mut Lsm = self
+                .ebpf
+                .program_mut(name)
+                .with_context(|| format!("missing program {name}"))?
+                .try_into()?;
+            prog.load(hook, &abtf)
+                .with_context(|| format!("load LSM hook {hook}"))?;
+        }
+        for (name, hook) in LSM_HOOKS {
+            let prog: &mut Lsm = self
+                .ebpf
+                .program_mut(name)
+                .context("missing LSM program")?
+                .try_into()?;
+            prog.attach()
+                .with_context(|| format!("attach LSM hook {hook}"))?;
+            tracing::info!(probe = %format!("lsm:{hook}"), "attached");
+        }
+        // Kernels accept LSM programs even when BPF LSM is inactive, so check
+        // that an open by this process reaches the hook.
+        let probe = EnforceConfig {
+            mode: ENFORCE_PROBE,
+            ..base
+        };
+        map_of::<Array<_, EnfConfigPod>>(&mut self.ebpf, "ENF_CONFIG")?.set(
+            0,
+            &EnfConfigPod(probe),
+            0,
+        )?;
+        let _ = fs::File::open("/proc/self/status");
+        let seen = map_of::<Array<_, u32>>(&mut self.ebpf, "ENF_SEEN")?.get(&0, 0)?;
+        map_of::<Array<_, EnfConfigPod>>(&mut self.ebpf, "ENF_CONFIG")?.set(
+            0,
+            &EnfConfigPod(EnforceConfig::default()),
+            0,
+        )?;
+        ensure!(
+            seen == 1,
+            "BPF LSM hooks attached but do not run (add bpf to the lsm= boot parameter)"
+        );
+        self.enforce = Some(EnforceState {
+            base,
+            policy: Policy::default(),
+            cgroups: BTreeMap::new(),
+        });
+        Ok(())
+    }
+
+    pub fn enforcing(&self) -> bool {
+        self.enforce.is_some()
+    }
+
+    /// Replaces the kernel policy. Returns the generation its decisions carry.
+    pub fn set_policy(
+        &mut self,
+        mut policy: Policy,
+        cgroups: BTreeMap<u64, [u32; 4]>,
+    ) -> Result<u32> {
+        let st = self
+            .enforce
+            .as_mut()
+            .context("enforcement is not enabled")?;
+        let ebpf = &mut self.ebpf;
+        let generation = st.policy.config.generation.wrapping_add(1);
+        // Pause decisions while the tables change.
+        map_of::<Array<_, EnfConfigPod>>(ebpf, "ENF_CONFIG")?.set(
+            0,
+            &EnfConfigPod(EnforceConfig::default()),
+            0,
+        )?;
+        for (h, name) in ["ENF_OPEN", "ENF_EXEC"].into_iter().enumerate() {
+            let mut m: LpmTrie<_, [u8; ENFORCE_PATH_LEN], PathHitPod> = map_of(ebpf, name)?;
+            for k in st.policy.paths[h].keys() {
+                m.remove(&path_key(k))?;
+            }
+            st.policy.paths[h].clear();
+            for (k, v) in &policy.paths[h] {
+                m.insert(&path_key(k), &PathHitPod(*v), 0)?;
+                st.policy.paths[h].insert(k.clone(), *v);
+            }
+        }
+        let mut m: LpmTrie<_, NetKeyPod, u32> = map_of(ebpf, "ENF_NET")?;
+        for (bits, k) in st.policy.nets.keys() {
+            m.remove(&Key::new(*bits, NetKeyPod(*k)))?;
+        }
+        st.policy.nets.clear();
+        for ((bits, k), v) in &policy.nets {
+            m.insert(&Key::new(*bits, NetKeyPod(*k)), v, 0)?;
+            st.policy.nets.insert((*bits, *k), *v);
+        }
+        let mut ports: HashMap<_, u32, u32> = map_of(ebpf, "ENF_PORTS")?;
+        for k in st.policy.ports.keys() {
+            ports.remove(k)?;
+        }
+        st.policy.ports.clear();
+        for (k, v) in &policy.ports {
+            ports.insert(k, v, 0)?;
+            st.policy.ports.insert(*k, *v);
+        }
+        policy.config = EnforceConfig {
+            generation,
+            agent_pid: st.base.agent_pid,
+            file_flags_off: st.base.file_flags_off,
+            socket_sk_off: st.base.socket_sk_off,
+            sock_family_off: st.base.sock_family_off,
+            socket_type_off: st.base.socket_type_off,
+            ..policy.config
+        };
+        self.set_cgroups(cgroups)?;
+        map_of::<Array<_, EnfConfigPod>>(&mut self.ebpf, "ENF_CONFIG")?.set(
+            0,
+            &EnfConfigPod(policy.config),
+            0,
+        )?;
+        self.enforce.as_mut().unwrap().policy = policy;
+        Ok(generation)
+    }
+
+    /// Updates which scoped entries apply to each cgroup.
+    pub fn set_cgroups(&mut self, cgroups: BTreeMap<u64, [u32; 4]>) -> Result<()> {
+        ensure!(
+            cgroups.len() <= MAX_ENFORCE_CGROUPS as usize,
+            "more than {MAX_ENFORCE_CGROUPS} cgroups in enforcement scope"
+        );
+        let st = self
+            .enforce
+            .as_mut()
+            .context("enforcement is not enabled")?;
+        let mut m: HashMap<_, u64, [u32; 4]> = map_of(&mut self.ebpf, "ENF_CGROUPS")?;
+        let gone: Vec<u64> = st
+            .cgroups
+            .keys()
+            .filter(|k| !cgroups.contains_key(k))
+            .copied()
+            .collect();
+        for k in gone {
+            m.remove(&k)?;
+            st.cgroups.remove(&k);
+        }
+        for (k, v) in cgroups {
+            if st.cgroups.get(&k) != Some(&v) {
+                m.insert(&k, &v, 0)?;
+                st.cgroups.insert(k, v);
+            }
+        }
+        Ok(())
+    }
+
+    /// Kernel decisions so far, in the order of `Outcome::DECISIONS`.
+    pub fn decisions(&mut self) -> Result<[u64; 4]> {
+        let mut out = [0; 4];
+        if self.enforce.is_some() {
+            let m: PerCpuArray<_, u64> = map_of(&mut self.ebpf, "ENF_COUNTS")?;
+            for (i, o) in out.iter_mut().enumerate() {
+                *o = m.get(&(i as u32 + 1), 0)?.iter().sum();
+            }
+        }
+        Ok(out)
     }
 
     pub fn dropped(&self) -> Result<u64> {

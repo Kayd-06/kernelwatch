@@ -4,8 +4,8 @@
 //! values, so cardinality does not grow with pods or processes.
 
 use crate::{
-    engine::Alert, engine::Engine, event::EventBody, kube::PodIndex, rules::EventType,
-    webhook::Stats,
+    enforce::Outcome, engine::Alert, engine::Engine, event::EventBody, kube::PodIndex,
+    rules::EventType, webhook::Stats,
 };
 use bytes::Bytes;
 use http::{Request, Response, StatusCode, header};
@@ -33,6 +33,8 @@ const TYPES: [&str; 7] = [
     "exec", "open", "connect", "cred", "ptrace", "module", "memfd",
 ];
 
+const ENFORCEMENT_STATES: [&str; 4] = ["off", "enforce", "dry_run", "unavailable"];
+
 type StatsFn = Box<dyn Fn() -> Stats + Send + Sync>;
 
 #[derive(Default)]
@@ -46,6 +48,9 @@ pub struct Metrics {
     latency_count: AtomicU64,
     latency_sum_ns: AtomicU64,
     ready: AtomicBool,
+    enforcement: AtomicU64,
+    enforced: AtomicU64,
+    decisions: [AtomicU64; 4],
     pods: PodIndex,
     webhook: Option<StatsFn>,
 }
@@ -82,6 +87,25 @@ impl Metrics {
                 (key, n)
             })
             .collect();
+    }
+
+    /// Sets the enforcement state: one of `ENFORCEMENT_STATES`.
+    pub fn set_enforcement(&self, state: &str) {
+        let i = ENFORCEMENT_STATES
+            .iter()
+            .position(|s| *s == state)
+            .unwrap_or(0);
+        self.enforcement.store(i as u64, Relaxed);
+    }
+
+    pub fn set_enforced(&self, entries: usize) {
+        self.enforced.store(entries as u64, Relaxed);
+    }
+
+    pub fn set_decisions(&self, n: [u64; 4]) {
+        for (c, v) in self.decisions.iter().zip(n) {
+            c.store(v, Relaxed);
+        }
     }
 
     pub fn reload_failed(&self) {
@@ -196,6 +220,42 @@ impl Metrics {
             "Pods known on this node.",
             self.pods.len() as u64,
         );
+
+        head(
+            &mut o,
+            "enforcement_state",
+            "gauge",
+            "Enforcement state; 1 for the current one.",
+        );
+        let cur = self.enforcement.load(Relaxed) as usize;
+        for (i, s) in ENFORCEMENT_STATES.iter().enumerate() {
+            let _ = writeln!(
+                o,
+                "kernelwatch_enforcement_state{{state=\"{s}\"}} {}",
+                u8::from(i == cur)
+            );
+        }
+        one(
+            &mut o,
+            "enforcement_entries",
+            "gauge",
+            "Entries installed in the kernel enforcement tables.",
+            self.enforced.load(Relaxed),
+        );
+        head(
+            &mut o,
+            "enforcement_decisions_total",
+            "counter",
+            "Decisions taken by the LSM hooks, before deduplication.",
+        );
+        for (d, c) in Outcome::DECISIONS.iter().zip(&self.decisions) {
+            let _ = writeln!(
+                o,
+                "kernelwatch_enforcement_decisions_total{{action=\"{}\"}} {}",
+                d.as_str(),
+                c.load(Relaxed)
+            );
+        }
 
         let w = self.webhook.as_ref().map(|f| f()).unwrap_or_default();
         head(
@@ -341,6 +401,8 @@ mod tests {
             "kernelwatch_alerts_total{rule_id=\"read-shadow\",severity=\"high\"} 0",
             "kernelwatch_rules_loaded 20",
             "kernelwatch_pods_tracked 0",
+            "kernelwatch_enforcement_state{state=\"off\"} 1",
+            "kernelwatch_enforcement_decisions_total{action=\"block\"} 0",
             "kernelwatch_webhook_deliveries_total{result=\"failure\"} 2",
             "kernelwatch_webhook_queue_dropped_total 1",
             "kernelwatch_event_latency_seconds_bucket{le=\"0.00001\"} 1",

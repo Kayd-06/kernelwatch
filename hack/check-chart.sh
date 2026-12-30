@@ -29,6 +29,17 @@ lacks "$out" "privileged: true"
 lacks "$out" "SYS_ADMIN"
 lacks "$out" "kind: ServiceMonitor"
 has "$out" "--ui-addr=127.0.0.1:9091"
+lacks "$out" "--enforce"
+lacks "$out" "securityfs"
+
+out=$(helm template kernelwatch "$chart" --set enforcement.enabled=true)
+has "$out" "- --enforce"
+lacks "$out" "--enforce-dry-run"
+has "$out" "--lsm-list=/host/sys/kernel/security/lsm"
+has "$out" "- KILL"
+lacks "$out" "SYS_ADMIN"
+out=$(helm template kernelwatch "$chart" --set enforcement.dryRun=true)
+has "$out" "- --enforce-dry-run"
 
 out=$(helm template kernelwatch "$chart" "${all[@]}" --set 'rules.disabledRules={read-shadow}')
 has "$out" "kind: ServiceMonitor"
@@ -54,5 +65,9 @@ if [ -n "${KERNELWATCH_BIN:-}" ]; then
   helm template kernelwatch "$chart" "${all[@]}" -s templates/configmap.yaml |
     sed -n '/rules.yaml: |/,$p' | tail -n +2 | sed 's/^    //' >"$tmp"
   "$KERNELWATCH_BIN" --rules "$tmp" --validate-rules
+  helm template kernelwatch "$chart" -f examples/kind-demo/enforce-values.yaml -s templates/configmap.yaml |
+    sed -n '/rules.yaml: |/,$p' | tail -n +2 | sed 's/^    //' >"$tmp"
+  out=$("$KERNELWATCH_BIN" --rules "$tmp" --validate-rules 2>&1)
+  lacks "$out" "cannot be enforced"
 fi
 echo "chart checks passed"

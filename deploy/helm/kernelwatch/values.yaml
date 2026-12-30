@@ -15,6 +15,19 @@ agent:
   logLevel: info
   extraArgs: []
 
+# Apply block and kill rule actions through BPF LSM. Needs "bpf" in
+# /sys/kernel/security/lsm on each node; otherwise the agent only alerts.
+enforcement:
+  enabled: false
+  # Evaluate in the kernel and log "would block" without denying anything.
+  # Implies enabled.
+  dryRun: false
+  # Added to security.capabilities while enforcement is on. KILL lets
+  # action: kill signal processes of other users.
+  capabilities: [KILL]
+  # Host path of securityfs.
+  securityfsPath: /sys/kernel/security
+
 rules:
   # Ship the built-in rule set.
   defaultRules: true

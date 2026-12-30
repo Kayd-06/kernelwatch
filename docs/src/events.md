@@ -84,3 +84,7 @@ Unless `--watch-path` is given, `open` events are captured for these prefixes pl
 /etc/kubernetes/
 /var/lib/kubelet/
 ```
+
+## Enforced events
+
+Events attached to an [enforced alert](enforcement.md#alerts) come from the LSM hooks. `filename` is the resolved path, `dfd` is `-100`, and `exec` events carry no arguments.

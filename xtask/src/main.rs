@@ -26,8 +26,8 @@ fn main() -> ExitCode {
         ["build-ebpf"] => build_ebpf().map(|_| ()),
         ["build"] => build(false),
         ["build", "--release"] => build(true),
-        ["test-ebpf"] => test_ebpf("sudo"),
-        ["test-ebpf", "--pidns"] => test_ebpf("sudo unshare --pid --fork --mount-proc"),
+        ["test-ebpf"] => test_ebpf(""),
+        ["test-ebpf", "--pidns"] => test_ebpf(" unshare --pid --fork --mount-proc"),
         ["help"] | ["--help"] | ["-h"] => {
             println!("{USAGE}");
             Ok(())
@@ -113,7 +113,15 @@ fn build(release: bool) -> Result<()> {
     run(&mut cmd)
 }
 
-fn test_ebpf(runner: &str) -> Result<()> {
+fn test_ebpf(wrap: &str) -> Result<()> {
+    // sudo drops the environment, so pass this through the runner.
+    let require = if env::var_os("KERNELWATCH_REQUIRE_LSM").is_some() {
+        " env KERNELWATCH_REQUIRE_LSM=1"
+    } else {
+        ""
+    };
+    let runner = format!("sudo{require}{wrap}");
+    let runner = runner.as_str();
     let object = build_ebpf()?;
     let mut cmd = Command::new("cargo");
     cmd.args([

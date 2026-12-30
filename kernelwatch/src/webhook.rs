@@ -126,6 +126,9 @@ pub fn payload(alert: &Alert, format: Format) -> Bytes {
                 p.pid,
                 slack_escape(&place),
             );
+            if alert.action != crate::enforce::Outcome::Alert {
+                text.push_str(&format!("\nAction: {}", alert.action.label()));
+            }
             if !alert.mitre.is_empty() {
                 text.push_str(&format!("\nMITRE ATT&amp;CK: {}", alert.mitre.join(", ")));
             }

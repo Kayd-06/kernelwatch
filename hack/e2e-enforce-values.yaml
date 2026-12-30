@@ -1,0 +1,41 @@
+enforcement:
+  enabled: true
+rules:
+  customRules:
+    - id: e2e-block-open
+      description: Block a file in the e2e namespace
+      severity: high
+      type: open
+      action: block
+      match:
+        all:
+          - {field: namespace, equals: kw-e2e}
+          - {field: filename, equals: /etc/hostname}
+    - id: e2e-block-exec
+      description: Block an executable in the e2e namespace
+      severity: high
+      type: exec
+      action: block
+      match:
+        all:
+          - {field: namespace, equals: kw-e2e}
+          - {field: filename, equals: /tmp/blocked-tool}
+    - id: e2e-block-connect
+      description: Block a destination in the e2e namespace
+      severity: high
+      type: connect
+      action: block
+      match:
+        all:
+          - {field: namespace, equals: kw-e2e}
+          - {field: dst_ip, cidr: 192.0.2.0/24}
+          - {field: dst_port, equals: 4444}
+    - id: e2e-kill-open
+      description: Kill on opening a file in the e2e namespace
+      severity: critical
+      type: open
+      action: kill
+      match:
+        all:
+          - {field: namespace, equals: kw-e2e}
+          - {field: filename, equals: /etc/group}

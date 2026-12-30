@@ -224,9 +224,90 @@ pub const fn event_size(kind: u32) -> Option<usize> {
         KIND_PTRACE => Some(size_of::<PtraceEvent>()),
         KIND_MODULE => Some(size_of::<ModuleEvent>()),
         KIND_MEMFD => Some(size_of::<MemfdEvent>()),
+        KIND_ENFORCE => Some(size_of::<EnforceEvent>()),
         _ => None,
     }
 }
+
+pub const KIND_ENFORCE: u32 = 8;
+
+/// Enforcement entries per hook. Each entry owns one bit of a mask.
+pub const MAX_ENFORCE: u32 = 32;
+/// Longest path an enforcement entry can name.
+pub const ENFORCE_PATH_LEN: usize = 128;
+pub const MAX_ENFORCE_CGROUPS: u32 = 16384;
+
+pub const HOOK_OPEN: u32 = 0;
+pub const HOOK_EXEC: u32 = 1;
+pub const HOOK_CONNECT: u32 = 2;
+
+/// `EnforceConfig::mode` used to check that the hooks run.
+pub const ENFORCE_PROBE: u32 = 3;
+
+pub const OUTCOME_BLOCK: u32 = 1;
+pub const OUTCOME_KILL: u32 = 2;
+pub const OUTCOME_WOULD_BLOCK: u32 = 3;
+pub const OUTCOME_WOULD_KILL: u32 = 4;
+
+/// Global enforcement settings. `mode`: 0 off, 1 enforce, 2 dry run.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EnforceConfig {
+    pub mode: u32,
+    pub generation: u32,
+    /// Entries per hook that apply to every cgroup.
+    pub everywhere: [u32; 3],
+    /// Connect entries that match any destination address.
+    pub any_net: u32,
+    /// Kill entries per hook. They win over block entries.
+    pub kill: [u32; 3],
+    /// The agent's own process, which is never subject to enforcement.
+    pub agent_pid: u32,
+    pub file_flags_off: u32,
+    pub socket_sk_off: u32,
+    pub sock_family_off: u32,
+    /// Connect entries that match any port.
+    pub any_port: u32,
+    pub socket_type_off: u32,
+}
+
+/// Value of a path trie node.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PathHit {
+    /// Entries whose prefix covers this node.
+    pub prefix: u32,
+    /// Entries that name exactly this node's path.
+    pub exact: u32,
+    pub len: u32,
+}
+
+/// Key of the connect trie. `family` is 4 or 6.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NetKey {
+    pub family: [u8; 4],
+    pub addr: [u8; 16],
+}
+
+/// A decision taken by an LSM hook. Size: 352 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EnforceEvent {
+    pub header: EventHeader,
+    pub hook: u32,
+    pub slot: u32,
+    pub generation: u32,
+    pub outcome: u32,
+    pub daddr: [u8; 16],
+    pub family: u16,
+    pub dport: u16,
+    pub flags: u32,
+    pub filename: [u8; PATH_LEN],
+}
+
+const _: () = assert!(size_of::<EnforceConfig>() == 60);
+const _: () = assert!(size_of::<EnforceEvent>() == 352);
 
 /// Why a path prefix cannot be installed in the filter map.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

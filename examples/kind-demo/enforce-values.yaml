@@ -1,0 +1,26 @@
+# Enforcement for the last part of the demo. These rules apply only in the
+# vault namespace, so the intrusion in shop is still observed and alerted on.
+enforcement:
+  enabled: true
+rules:
+  customRules:
+    - id: demo-block-token
+      description: Blocked a read of the service account token
+      severity: high
+      type: open
+      action: block
+      mitre: [T1528]
+      match:
+        all:
+          - {field: namespace, equals: vault}
+          - {field: filename, prefix: /run/secrets/kubernetes.io/}
+    - id: demo-block-mining
+      description: Blocked a connection to a mining pool port
+      severity: high
+      type: connect
+      action: block
+      mitre: [T1496]
+      match:
+        all:
+          - {field: namespace, equals: vault}
+          - {field: dst_port, equals: 3333}

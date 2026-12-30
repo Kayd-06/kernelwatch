@@ -2,7 +2,7 @@
 
 kernelwatch is an eBPF runtime security agent for Kubernetes, written in Rust with [Aya](https://github.com/aya-rs/aya) and [kube-rs](https://github.com/kube-rs/kube). It works in the same space as Falco and Tetragon: probes in the kernel observe what processes do, and a userspace agent ties each event to the pod and container it came from.
 
-It traces process execution with arguments, outbound TCP connections, opens of sensitive files, credential changes, `ptrace`, kernel module loads and fileless execution, checks them against YAML detection rules, and writes events and alerts as newline-delimited JSON. Alerts can also go to a webhook. A built-in web dashboard and a terminal UI show activity as it happens.
+It traces process execution with arguments, outbound TCP connections, opens of sensitive files, credential changes, `ptrace`, kernel module loads and fileless execution, checks them against YAML detection rules, and writes events and alerts as newline-delimited JSON. Alerts can also go to a webhook. A built-in web dashboard and a terminal UI show activity as it happens. An optional enforcement mode can deny opens, executions and connections in the kernel.
 
 **[Read the documentation](https://kayd-06.github.io/kernelwatch/)**
 
@@ -12,7 +12,7 @@ It traces process execution with arguments, outbound TCP connections, opens of s
 examples/kind-demo/run.sh
 ```
 
-This creates a kind cluster, installs kernelwatch and runs a harmless ten-step intrusion in a test pod, showing each alert as it fires. It then opens the dashboard. You need Docker, kind, kubectl and Helm on Linux. The first run also builds the image, which takes longer. See [the demo guide](examples/kind-demo/README.md).
+This creates a kind cluster, installs kernelwatch and runs a harmless ten-step intrusion in a test pod, showing each alert as it fires. Where BPF LSM is active, it then shows two of those moves being blocked in a second pod. It ends by opening the dashboard. You need Docker, kind, kubectl and Helm on Linux. The first run also builds the image, which takes longer. See [the demo guide](examples/kind-demo/README.md).
 
 Without a cluster, try `cargo run -p kernelwatch -- tui --replay examples/replay/incident.ndjson`.
 
@@ -128,6 +128,7 @@ Rules are stored in a ConfigMap. After `helm upgrade` changes them, running agen
 | Runs as root | `tracefs` is readable only by root, and capabilities granted to a non-root container user are not effective |
 | `CAP_BPF`, `CAP_PERFMON` | Load tracing programs and attach them to tracepoints |
 | `CAP_SYS_RESOURCE` | Lets kernels before 5.11 charge BPF memory. Can be removed on newer kernels |
+| `CAP_KILL` and read-only `/sys/kernel/security` | Only with enforcement: signal processes of other users and check that BPF LSM is active |
 | `hostPID: true` | The agent only reports processes in its own PID namespace, and reads `/proc` for parent names and cgroups |
 | Read-only `/sys/kernel/btf`, `/sys/kernel/tracing`, `/sys/fs/cgroup` | Struct offsets, tracepoint ids and the node's cgroup tree |
 | ClusterRole: `get`, `list`, `watch` on pods | Pod metadata. The watch is filtered by the `NODE_NAME` downward API value |
@@ -172,6 +173,9 @@ sudo KUBECONFIG=$HOME/.kube/config ./target/release/kernelwatch \
 | `--record FILE` | Save raw events in the replay format |
 | `--rules FILE` | YAML detection rules instead of the built-in set |
 | `--validate-rules` | Check `--rules` and exit |
+| `--enforce` | Apply `block` and `kill` actions through BPF LSM. Off by default |
+| `--enforce-dry-run` | Report what enforcement would do without acting |
+| `--lsm-list FILE` | File listing active security modules |
 | `--output all\|alerts\|events` | What to print. `events` turns detection off |
 | `--alert-webhook URL` | POST alerts to a webhook |
 | `--webhook-format json\|slack` | Webhook payload format |
@@ -273,7 +277,7 @@ rules:
         - {field: pod, glob: "healthcheck-*"}
 ```
 
-- **Fields:** `comm`, `parent_comm`, `uid`, `namespace`, `pod`, `container`, `scope` (`host`, `container`, `pod`) on every type; `filename` on `exec` and `open`; `access` (`read` or `write`, from the open flags) on `open`; `dst_ip` and `dst_port` on `connect`. The other fields are listed below.
+- **Fields:** `comm`, `parent_comm`, `uid`, `namespace`, `pod`, `container`, `scope` (`host`, `container`, `pod`), `cgroup_path` on every type; `filename` on `exec` and `open`; `access` (`read` or `write`, from the open flags) on `open`; `dst_ip` and `dst_port` on `connect`. The other fields are listed below.
 - **Operators:** `equals`, `in`, `prefix`, `suffix`, `contains`, `glob`, `regex` and `cidr`. All but `equals` and `in` accept one value or a list. Boolean fields take `equals: true` or `false`. Conditions combine with `all`, `any` and `not`.
 - **Missing fields** never match, so `not` around one is true. `parent_comm` comes from processes the agent has already seen; in live mode it also checks `/proc`.
 - **Exceptions:** a rule does not fire when its `except` condition matches. `enabled: false` turns a rule off.
@@ -351,6 +355,8 @@ Captured from a pod in a kind cluster, pretty-printed:
     "T1552.007"
   ],
   "suppressed": 0,
+  "action": "alert",
+  "blocked": false,
   "event": {
     "time": "2026-12-29T13:24:11.737331Z",
     "type": "open",
@@ -379,7 +385,7 @@ Captured from a pod in a kind cluster, pretty-printed:
 }
 ```
 
-Alerts share stdout with events and are identified by `"kind": "alert"`. `event` holds the full triggering event.
+Alerts share stdout with events and are identified by `"kind": "alert"`. `event` holds the full triggering event. `action` and `blocked` say whether enforcement stopped it.
 
 ### Webhook alerts
 
@@ -390,6 +396,29 @@ sudo --preserve-env=KERNELWATCH_WEBHOOK_URL,KERNELWATCH_WEBHOOK_SECRET kernelwat
 ```
 
 Each alert is sent as one HTTP POST, either as the alert JSON (`json`) or as a Slack incoming-webhook message (`slack`). With a secret set, `X-Kernelwatch-Signature: sha256=<hex>` carries the HMAC-SHA256 of the body. Network errors, timeouts, 408, 429 and 5xx responses are retried up to four attempts in total with exponential backoff. Delivery runs in the background behind a queue of 1024 alerts; when it is full, new alerts are dropped from the webhook and counted, but still reach stdout. Logs show only the scheme and host of the URL.
+
+## Enforcement
+
+Enforcement is off by default. Turn it on with `--enforce` or the chart value `enforcement.enabled=true`, and try `--enforce-dry-run` or `enforcement.dryRun=true` first. Rules then honor `action: block`, which fails the call with `EPERM`, and `action: kill`, which also sends `SIGKILL`.
+
+```yaml
+  - id: block-tmp-exec
+    description: Execution from /tmp in a pod
+    severity: high
+    type: exec
+    action: block
+    match:
+      all:
+        - {field: scope, equals: pod}
+        - {field: filename, prefix: /tmp/}
+```
+
+- BPF LSM hooks cover `open` (`file_open`), `exec` (`bprm_check_security`) and `connect` (`socket_connect`). Paths are resolved by the kernel, so symlinks and `..` do not get around a rule.
+- The kernel matches exact paths, path prefixes, destination addresses, CIDRs and ports. Workload conditions choose the cgroups. Rules with other conditions stay alert-only and log a warning.
+- If `/sys/kernel/security/lsm` lacks `bpf`, the agent logs a warning, sets `kernelwatch_enforcement_state{state="unavailable"}` and keeps alerting.
+- Try it without root: `kernelwatch --replay examples/replay/sample.ndjson --rules examples/enforce/rules.yaml --enforce`.
+
+See the [enforcement guide](https://kayd-06.github.io/kernelwatch/enforcement.html) for limits and details.
 
 ## Metrics
 
@@ -405,6 +434,9 @@ In live mode the agent serves `/metrics` and `/healthz` on `--metrics-addr` (def
 | `kernelwatch_rule_reload_errors_total` | counter | |
 | `kernelwatch_rules_loaded` | gauge | |
 | `kernelwatch_pods_tracked` | gauge | |
+| `kernelwatch_enforcement_state` | gauge | `state` (`off`, `enforce`, `dry_run`, `unavailable`) |
+| `kernelwatch_enforcement_entries` | gauge | |
+| `kernelwatch_enforcement_decisions_total` | counter | `action` (`block`, `kill`, `would_block`, `would_kill`) |
 | `kernelwatch_event_latency_seconds` | histogram | Time from kernel event to processed |
 | `kernelwatch_build_info` | gauge | `version`, `arch` |
 
@@ -482,7 +514,7 @@ In a later side-by-side run, argument capture and the newer probes moved CPU at 
 
 ## Limitations
 
-- `open` events record the attempt, with the path exactly as the caller passed it. Relative paths, symlinks and `..` segments are not resolved, and `openat2` is not traced. Treat the prefix filter as a volume control, not a security boundary.
+- `open` events record the attempt, with the path exactly as the caller passed it. Relative paths, symlinks and `..` segments are not resolved, and `openat2` is not traced. Treat the prefix filter as a volume control, not a security boundary. Enforced rules use the resolved path instead.
 - `connect` events record the attempt, whether or not the handshake completes.
 - Arguments are recorded verbatim, so secrets passed on a command line end up in events, alerts and webhooks. Anything past 16 arguments or 1024 bytes is not seen, and commands typed into an interactive shell are only visible when they start a new process.
 - `cred` events cover the listed syscalls and exec. Changes made by `setfsuid`, `prctl` or a kernel exploit are not seen. libc applies `setuid` to every thread, which produces one event per thread.
@@ -503,7 +535,7 @@ hack/check-chart.sh        # helm lint and render checks
 node hack/ui-test.mjs target/debug/kernelwatch   # browser test, needs Node 22+ and Chrome
 ```
 
-The kernel tests are `#[ignore]` by default. CI runs them on every pull request.
+The kernel tests are `#[ignore]` by default. CI runs them on every pull request. The enforcement tests are skipped on kernels without BPF LSM unless `KERNELWATCH_REQUIRE_LSM=1` is set, as it is in CI.
 
 ## Verifying releases
 
@@ -538,12 +570,14 @@ Done:
 - Web dashboard and terminal UI
 - Overhead benchmarks and a one-command `kind` demo
 - Command-line arguments and probes for privilege changes, `ptrace`, kernel modules and fileless execution
+- Opt-in blocking with BPF LSM
 
 Next:
 
 - More probes: `openat2`, `setns` and `chmod`
 - Redaction of secrets in captured arguments
-- Resolved file paths instead of the raw path passed to `openat`
+- Resolved file paths for ordinary `open` events, as enforcement already uses
+- More conditions that can be enforced in the kernel
 - A cluster-wide view that combines agents from every node
 - Faster rule matching for large rule sets
 

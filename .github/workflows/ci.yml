@@ -66,9 +66,9 @@ jobs:
       - name: Build eBPF object
         run: cargo xtask build-ebpf
       - name: Run privileged kernel tests
-        run: cargo xtask test-ebpf
+        run: KERNELWATCH_REQUIRE_LSM=1 cargo xtask test-ebpf
       - name: Run privileged kernel tests in a nested PID namespace
-        run: cargo xtask test-ebpf --pidns
+        run: KERNELWATCH_REQUIRE_LSM=1 cargo xtask test-ebpf --pidns
       - name: Smoke benchmark
         run: |
           cargo xtask build
@@ -105,8 +105,8 @@ jobs:
           docker cp "$cid:/usr/local/bin/kernelwatch" /tmp/kernelwatch
           docker rm "$cid"
           KERNELWATCH_BIN=/tmp/kernelwatch hack/check-chart.sh
-      - run: hack/e2e-kind.sh kernelwatch:dev
-      - run: examples/kind-demo/run.sh --no-wait --image kernelwatch:dev
+      - run: KERNELWATCH_REQUIRE_LSM=1 hack/e2e-kind.sh kernelwatch:dev
+      - run: KERNELWATCH_REQUIRE_LSM=1 examples/kind-demo/run.sh --no-wait --image kernelwatch:dev
 
   arm64:
     name: arm64 image & kernel tests
@@ -126,7 +126,7 @@ jobs:
         with:
           tool: bpf-linker@0.13.0
       - run: uname -m && uname -r && cat /sys/kernel/security/lsm
-      - run: timeout 600 cargo xtask test-ebpf
+      - run: KERNELWATCH_REQUIRE_LSM=1 timeout 600 cargo xtask test-ebpf
       - uses: docker/setup-buildx-action@v4
       - uses: docker/build-push-action@v7
         with:

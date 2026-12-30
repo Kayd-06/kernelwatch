@@ -27,6 +27,21 @@ impl Pipeline {
         Ok(self.enrich(RawEvent::decode(record)?))
     }
 
+    /// An empty event carrying the workload identity of cgroup `id`.
+    pub fn workload_of(&mut self, id: u64) -> Event {
+        self.enrich(RawEvent {
+            ktime_ns: 0,
+            cgroup_id: id,
+            pid: 0,
+            tid: 0,
+            ppid: 0,
+            uid: 0,
+            gid: 0,
+            comm: String::new(),
+            body: crate::event::EventBody::exec(""),
+        })
+    }
+
     pub fn enrich(&mut self, raw: RawEvent) -> Event {
         let path = self
             .cgroups

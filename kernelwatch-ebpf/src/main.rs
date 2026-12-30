@@ -17,6 +17,8 @@ use aya_ebpf::{
 use core::ptr::addr_of_mut;
 use kernelwatch_common::*;
 
+mod lsm;
+
 const BPF_F_NO_PREALLOC: u32 = 1;
 const TCP_CLOSE: i32 = 7;
 const TCP_SYN_SENT: i32 = 2;

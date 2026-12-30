@@ -45,3 +45,11 @@ Change `--metrics-addr` or `--ui-addr`, or pass an empty value to disable the li
 - **ClusterIP services time out.** Hosts without the `xt_statistic` module cannot run kube-proxy in iptables mode. The e2e and demo scripts switch it to nftables. By hand, set `mode: nftables` in the `kube-proxy` ConfigMap and restart the DaemonSet.
 - **`kind load docker-image` fails.** With Docker's containerd image store, pulled multi-arch images can lack layers for other platforms. Import the image with `ctr --namespace=k8s.io images import --digests` on the node instead.
 - **The agent cannot reach the API from the host.** Pass `KUBECONFIG` through `sudo` and set `--node-name kind-control-plane`.
+
+## `enforcement unavailable, falling back to alert-only`
+
+Check that `/sys/kernel/security/lsm` contains `bpf`. If not, the kernel needs `CONFIG_BPF_LSM=y` and `bpf` in its `lsm=` boot parameter. If the message names a hook that failed to load, the kernel may be too old for that hook or lack a permission. Enforcement is tested on Linux 6.12 and on the kernels of the GitHub-hosted runners.
+
+## A `block` rule does not block
+
+Run `--validate-rules` to see whether the rule can be enforced. Check that the path in the rule is fully resolved with `readlink -f`, and that `--enforce` or `enforcement.enabled` is set.

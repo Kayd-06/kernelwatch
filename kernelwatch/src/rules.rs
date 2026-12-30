@@ -43,6 +43,26 @@ impl Severity {
     }
 }
 
+/// What a rule asks for when it matches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Action {
+    #[default]
+    Alert,
+    Block,
+    Kill,
+}
+
+impl Action {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Alert => "alert",
+            Self::Block => "block",
+            Self::Kill => "kill",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EventType {
@@ -114,6 +134,8 @@ struct RawRule {
     #[serde(rename = "match")]
     matcher: Value,
     except: Option<Value>,
+    #[serde(default)]
+    action: Action,
 }
 
 fn yes() -> bool {
@@ -139,6 +161,7 @@ enum Field {
     Pod,
     Container,
     Scope,
+    CgroupPath,
     Args,
     Cmdline,
     ArgsTruncated,
@@ -191,6 +214,7 @@ const FIELDS: &[(&str, Field)] = &[
     ("pod", Field::Pod),
     ("container", Field::Container),
     ("scope", Field::Scope),
+    ("cgroup_path", Field::CgroupPath),
     ("args", Field::Args),
     ("cmdline", Field::Cmdline),
     ("args_truncated", Field::ArgsTruncated),
@@ -298,6 +322,7 @@ impl Field {
             Self::Comm => Val::Str((&p.comm).into()),
             Self::ParentComm => Val::Str((c.parent_comm?).into()),
             Self::Uid => Val::Int(p.uid),
+            Self::CgroupPath => Val::Str((w.cgroup_path.as_deref()?).into()),
             Self::Namespace => Val::Str((w.namespace.as_deref()?).into()),
             Self::Pod => Val::Str((w.pod.as_deref()?).into()),
             Self::Container => Val::Str((w.container.as_deref()?).into()),
@@ -721,6 +746,7 @@ pub struct Rule {
     pub event_type: EventType,
     pub mitre: Vec<String>,
     pub dedup_window: Duration,
+    pub action: Action,
     matcher: Cond,
     except: Option<Cond>,
 }
@@ -730,6 +756,200 @@ impl Rule {
         self.event_type == EventType::of(&c.event.body)
             && self.matcher.eval(c)
             && !self.except.as_ref().is_some_and(|e| e.eval(c))
+    }
+}
+
+/// One target an LSM hook can match on its own.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Target {
+    Path {
+        path: String,
+        exact: bool,
+    },
+    Net {
+        net: Option<IpNet>,
+        port: Option<u16>,
+    },
+}
+
+impl Field {
+    fn is_workload(self) -> bool {
+        matches!(
+            self,
+            Self::Namespace | Self::Pod | Self::Container | Self::Scope | Self::CgroupPath
+        )
+    }
+}
+
+impl Cond {
+    fn only_workload(&self) -> bool {
+        match self {
+            Self::All(v) | Self::Any(v) => v.iter().all(Self::only_workload),
+            Self::Not(x) => x.only_workload(),
+            Self::Leaf(f, _) => f.is_workload(),
+        }
+    }
+}
+
+fn unsupported(c: &Cond) -> String {
+    match c {
+        Cond::Leaf(f, _) => {
+            let name = FIELDS.iter().find(|(_, x)| x == f).map_or("?", |(n, _)| n);
+            format!("the condition on `{name}` cannot be evaluated in the kernel")
+        }
+        _ => "`any` and `not` on target fields cannot be evaluated in the kernel".into(),
+    }
+}
+
+fn conjuncts<'a>(c: &'a Cond, out: &mut Vec<&'a Cond>) {
+    match c {
+        Cond::All(v) if !c.only_workload() => v.iter().for_each(|x| conjuncts(x, out)),
+        _ => out.push(c),
+    }
+}
+
+fn full_net(a: IpAddr) -> IpNet {
+    IpNet::from(a)
+}
+
+impl Rule {
+    /// Splits the rule into kernel targets. Workload conditions stay in
+    /// userspace and are resolved per cgroup by [`Rule::applies_to`].
+    /// Returns why the rule cannot be enforced otherwise.
+    pub fn kernel_targets(&self) -> Result<Vec<Target>, String> {
+        if !matches!(
+            self.event_type,
+            EventType::Open | EventType::Exec | EventType::Connect
+        ) {
+            return Err(format!(
+                "{} events cannot be enforced",
+                self.event_type.as_str()
+            ));
+        }
+        if let Some(e) = &self.except
+            && !e.only_workload()
+        {
+            return Err("`except` may only use workload fields".into());
+        }
+        let mut parts = Vec::new();
+        conjuncts(&self.matcher, &mut parts);
+        let mut paths: Option<Vec<Target>> = None;
+        let mut nets: Option<Vec<IpNet>> = None;
+        let mut ports: Option<Vec<u16>> = None;
+        let twice = || "more than one condition on the same target field".to_string();
+        for c in parts {
+            if c.only_workload() {
+                continue;
+            }
+            let Cond::Leaf(f, op) = c else {
+                return Err(unsupported(c));
+            };
+            let path = |p: &String, exact| Target::Path {
+                path: p.clone(),
+                exact,
+            };
+            let mut sorted_ints = |mut v: Vec<u32>| {
+                v.sort_unstable();
+                if ports
+                    .replace(v.into_iter().map(|p| p as u16).collect())
+                    .is_some()
+                {
+                    return Err(twice());
+                }
+                Ok(())
+            };
+            let mut set_nets = |mut v: Vec<IpNet>| {
+                v.sort_unstable();
+                if nets.replace(v).is_some() {
+                    return Err(twice());
+                }
+                Ok(())
+            };
+            let found = match (f, op) {
+                (Field::Filename, Op::EqStr(s)) => vec![path(s, true)],
+                (Field::Filename, Op::InStr(s)) => {
+                    let mut v: Vec<_> = s.iter().collect();
+                    v.sort();
+                    v.into_iter().map(|s| path(s, true)).collect()
+                }
+                (Field::Filename, Op::Prefix(s)) => s.iter().map(|s| path(s, false)).collect(),
+                (Field::DstPort, Op::EqInt(p)) => {
+                    sorted_ints(vec![*p])?;
+                    continue;
+                }
+                (Field::DstPort, Op::InInt(p)) => {
+                    sorted_ints(p.iter().copied().collect())?;
+                    continue;
+                }
+                (Field::DstIp, Op::EqIp(a)) => {
+                    set_nets(vec![full_net(*a)])?;
+                    continue;
+                }
+                (Field::DstIp, Op::InIp(a)) => {
+                    set_nets(a.iter().copied().map(full_net).collect())?;
+                    continue;
+                }
+                (Field::DstIp, Op::Cidr(n)) => {
+                    set_nets(n.clone())?;
+                    continue;
+                }
+                _ => return Err(unsupported(c)),
+            };
+            if paths.replace(found).is_some() {
+                return Err(twice());
+            }
+        }
+        if self.event_type != EventType::Connect {
+            let paths = paths.ok_or("needs a `filename` condition")?;
+            for t in &paths {
+                if let Target::Path { path, .. } = t {
+                    if !path.starts_with('/') {
+                        return Err(format!("path {path:?} is not absolute"));
+                    }
+                    if path.len() > kernelwatch_common::ENFORCE_PATH_LEN || path.contains('\0') {
+                        return Err(format!(
+                            "path {path:?} is invalid or longer than {} bytes",
+                            kernelwatch_common::ENFORCE_PATH_LEN
+                        ));
+                    }
+                }
+            }
+            return Ok(paths);
+        }
+        if nets.is_none() && ports.is_none() {
+            return Err("needs a `dst_ip` or `dst_port` condition".into());
+        }
+        let nets: Vec<_> = nets.map_or(vec![None], |v| v.into_iter().map(Some).collect());
+        let ports: Vec<_> = ports.map_or(vec![None], |v| v.into_iter().map(Some).collect());
+        if nets.len() * ports.len() > kernelwatch_common::MAX_ENFORCE as usize {
+            return Err("too many address and port combinations".into());
+        }
+        Ok(nets
+            .iter()
+            .flat_map(|n| ports.iter().map(move |p| Target::Net { net: *n, port: *p }))
+            .collect())
+    }
+
+    /// True when the rule has workload conditions.
+    pub fn is_scoped(&self) -> bool {
+        let mut parts = Vec::new();
+        conjuncts(&self.matcher, &mut parts);
+        self.except.is_some() || parts.iter().any(|c| c.only_workload())
+    }
+
+    /// Whether the workload conditions hold for `event`'s workload.
+    pub fn applies_to(&self, event: &Event) -> bool {
+        let ctx = Ctx {
+            event,
+            parent_comm: None,
+        };
+        let mut parts = Vec::new();
+        conjuncts(&self.matcher, &mut parts);
+        parts
+            .iter()
+            .filter(|c| c.only_workload())
+            .all(|c| c.eval(&ctx))
+            && !self.except.as_ref().is_some_and(|e| e.eval(&ctx))
     }
 }
 
@@ -796,6 +1016,7 @@ impl RuleSet {
                     .map_err(fail)?
                     .unwrap_or(default),
                 id: r.id,
+                action: r.action,
                 description: r.description,
                 severity: r.severity,
                 event_type: t,

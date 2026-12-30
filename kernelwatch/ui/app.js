@@ -10,6 +10,8 @@ function el(tag, cls, ...kids) {
 }
 const SEV = ['low', 'medium', 'high', 'critical'];
 const rank = (s) => SEV.indexOf(s);
+const ACT = { block: 'blocked', kill: 'killed', would_block: 'would block', would_kill: 'would kill' };
+const actTag = (a) => (Object.hasOwn(ACT, a.action) ? el('span', 'act ' + (a.blocked ? 'act-on' : 'act-dry'), ACT[a.action]) : null);
 const sevCls = (s) => (rank(s) < 0 ? '' : 'sev-' + s);
 const TYPES = ['', 'exec', 'open', 'connect', 'other'];
 const group = (t) => (TYPES.includes(t) ? t : 'other');
@@ -121,7 +123,7 @@ function renderRules() {
   $('rule-rows').replaceChildren(...rules.map((r) => {
     const bar = el('i'); bar.style.width = (r.hits / max) * 130 + 'px';
     const tr = el('tr', sevCls(r.severity) + (r.hits ? '' : ' idle'),
-      el('td', 'tag', r.severity), el('td', '', r.id, el('span', 'desc', r.description)),
+      el('td', 'tag', r.severity), el('td', '', r.id, r.action === 'block' || r.action === 'kill' ? el('span', 'act act-rule', r.action) : null, el('span', 'desc', r.description)),
       el('td', 'c-type t-' + r.event_type, r.event_type), el('td', 'c-mitre', el('div', 'chips', ...r.mitre.map(chip))),
       el('td', 'num', el('div', 'hits', bar, el('span', r.hits ? '' : 'dim', String(r.hits)))));
     return clickable(tr, () => { S.f.rule = r.id; applyFilters(); go('stream'); });
@@ -136,8 +138,8 @@ function renderAlerts() {
     const a = it.alert, e = a.event;
     const li = el('li', 'al ' + sevCls(a.severity) + (it.seq > S.fresh ? ' fresh' : ''),
       el('div', 'al-top', el('span', 'tag', a.severity + (a.suppressed ? ' +' + a.suppressed : '')), el('time', '', clock(a.time))),
-      el('div', 'al-rule', a.rule_id),
-      el('div', 'al-what', el('b', '', e.process.comm), ' ' + ({ exec: 'ran', open: 'opened', connect: '→' }[e.type] || e.type) + ' ', el('b', '', target(e))),
+      el('div', 'al-rule', a.rule_id, actTag(a)),
+      el('div', 'al-what', el('b', '', e.process.comm), ' ' + ((a.blocked ? { exec: 'tried to run', open: 'tried to open', connect: '→' } : { exec: 'ran', open: 'opened', connect: '→' })[e.type] || e.type) + ' ', el('b', '', target(e))),
       el('div', 'al-where', keyOf(e) + ' · pid ' + e.process.pid),
       el('div', 'chips', ...a.mitre.map(chip)));
     li.dataset.seq = it.seq;
@@ -216,7 +218,7 @@ function openDetail({ title, kicker, sev, desc, mitre, e, raw }) {
   $('d-kicker').textContent = kicker; $('d-title').textContent = title; $('d-desc').textContent = desc; $('d-desc').hidden = !desc;
   $('d-chips').replaceChildren(...mitre.map(chip));
   const p = e.process, w = e.workload;
-  const fields = [['time', e.time], ['event', e.type], ['target', e.type === 'exec' ? e.filename : target(e)], ['args', e.args?.length ? e.args.map((a) => JSON.stringify(a)).join(' ') + (e.args_truncated ? ' (truncated)' : '') : null], ['unlinked', e.unlinked_exe], ['process', `${p.comm}  pid ${p.pid}  ppid ${p.ppid}  uid ${p.uid}`], ['workload', keyOf(e)], ['container', w.container], ['cgroup', w.cgroup_path || w.cgroup_id]];
+  const fields = [['time', e.time], ['action', raw.kind === 'alert' ? raw.action || 'alert' : null], ['blocked', raw.kind === 'alert' ? (raw.blocked ? 'yes' : 'no') : null], ['event', e.type], ['target', e.type === 'exec' ? e.filename : target(e)], ['args', e.args?.length ? e.args.map((a) => JSON.stringify(a)).join(' ') + (e.args_truncated ? ' (truncated)' : '') : null], ['unlinked', e.unlinked_exe], ['process', `${p.comm}  pid ${p.pid}  ppid ${p.ppid}  uid ${p.uid}`], ['workload', keyOf(e)], ['container', w.container], ['cgroup', w.cgroup_path || w.cgroup_id]];
   $('d-fields').replaceChildren(...fields.filter((f) => f[1] != null).flatMap(([k, v]) => [el('dt', '', k), el('dd', '', String(v))]));
   $('d-json').replaceChildren(...highlight(json));
   $('detail').showModal(); $('detail').scrollTop = 0;
