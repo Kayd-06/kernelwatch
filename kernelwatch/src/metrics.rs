@@ -39,7 +39,7 @@ type StatsFn = Box<dyn Fn() -> Stats + Send + Sync>;
 
 #[derive(Default)]
 pub struct Metrics {
-    events: [AtomicU64; 8],
+    events: [AtomicU64; TYPES.len()],
     dropped: AtomicU64,
     alerts: Mutex<BTreeMap<(String, &'static str), u64>>,
     rules: AtomicU64,
@@ -414,6 +414,30 @@ mod tests {
         }
         assert!(out.contains("kernelwatch_build_info{version="));
         assert!(!out.contains("web-7d9f"));
+    }
+
+    #[test]
+    fn counts_chmod_and_setns_events() {
+        use crate::event::EventBody;
+        let m = Metrics::default();
+        m.event(&EventBody::Chmod {
+            syscall: "fchmodat".into(),
+            filename: "/tmp/x".into(),
+            fd: -100,
+            mode: "04755".into(),
+            setuid: true,
+            setgid: false,
+        });
+        m.event(&EventBody::Setns {
+            fd: 5,
+            flags: 0,
+            namespaces: vec!["any".into()],
+            success: true,
+            errno: None,
+        });
+        let out = m.render();
+        assert!(out.contains(r##"kernelwatch_events_total{type="chmod"} 1"##));
+        assert!(out.contains(r##"kernelwatch_events_total{type="setns"} 1"##));
     }
 
     async fn get(addr: SocketAddr, path: &str) -> String {
