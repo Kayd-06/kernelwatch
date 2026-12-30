@@ -25,7 +25,7 @@ const TCP_SYN_SENT: i32 = 2;
 const IPPROTO_TCP: u16 = 6;
 #[cfg_attr(not(kw_legacy_open), allow(dead_code))]
 const AT_FDCWD: i32 = -100;
-#[cfg(kw_legacy_open)]
+
 #[map]
 static EVENTS: RingBuf = RingBuf::with_byte_size(RING_BUF_BYTES, 0);
 
