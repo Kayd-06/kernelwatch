@@ -19,6 +19,9 @@ pub const KIND_CRED: u32 = 4;
 pub const KIND_PTRACE: u32 = 5;
 pub const KIND_MODULE: u32 = 6;
 pub const KIND_MEMFD: u32 = 7;
+/// A `setns` call.
+/// Numbered after `KIND_ENFORCE` (8) and `KIND_CHMOD` (9, see the chmod PR).
+pub const KIND_SETNS: u32 = 10;
 
 /// Most command-line bytes captured per exec, including separators.
 pub const ARGS_LEN: usize = 1024;
@@ -181,6 +184,32 @@ pub struct MemfdEvent {
     pub name: [u8; NAME_LEN],
 }
 
+/// Namespace type flags accepted by `setns`, in `CLONE_NEW*` bit order.
+pub const NS_TYPES: [(u32, &str); 8] = [
+    (0x0002_0000, "mnt"),
+    (0x0200_0000, "cgroup"),
+    (0x0400_0000, "uts"),
+    (0x0800_0000, "ipc"),
+    (0x1000_0000, "user"),
+    (0x2000_0000, "pid"),
+    (0x4000_0000, "net"),
+    (0x0000_0080, "time"),
+];
+
+/// A `setns` call. Size: 72 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SetnsEvent {
+    pub header: EventHeader,
+    /// The namespace fd.
+    pub fd: i32,
+    /// The requested namespace type, or 0 for any type.
+    pub nstype: u32,
+    /// 0 on success, otherwise a negative errno.
+    pub ret: i32,
+    pub _pad: u32,
+}
+
 /// An outbound TCP connection attempt. Size: 80 bytes.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,6 +242,7 @@ const _: () = assert!(size_of::<EventHeader>() == 56);
 const _: () = assert!(size_of::<ExecEvent>() == 1416);
 const _: () = assert!(size_of::<ConnectEvent>() == 80);
 const _: () = assert!(size_of::<OpenEvent>() == 320);
+const _: () = assert!(size_of::<SetnsEvent>() == 72);
 
 /// Byte length of the event of the given kind.
 pub const fn event_size(kind: u32) -> Option<usize> {
@@ -224,6 +254,7 @@ pub const fn event_size(kind: u32) -> Option<usize> {
         KIND_PTRACE => Some(size_of::<PtraceEvent>()),
         KIND_MODULE => Some(size_of::<ModuleEvent>()),
         KIND_MEMFD => Some(size_of::<MemfdEvent>()),
+        KIND_SETNS => Some(size_of::<SetnsEvent>()),
         KIND_ENFORCE => Some(size_of::<EnforceEvent>()),
         _ => None,
     }

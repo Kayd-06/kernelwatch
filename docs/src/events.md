@@ -32,7 +32,7 @@ Captured from a pod in a kind cluster, pretty-printed:
 | Field | Description |
 | --- | --- |
 | `time` | RFC 3339 UTC timestamp |
-| `type` | `exec`, `connect`, `open`, `cred`, `ptrace`, `module` or `memfd` |
+| `type` | `exec`, `connect`, `open`, `cred`, `ptrace`, `module`, `memfd` or `setns` |
 | `filename` | `exec` and `open`: path, truncated at 255 bytes |
 | `args` | `exec`: up to 16 arguments within 1024 bytes, including `argv[0]`. Omitted when empty, as in older recordings |
 | `args_truncated` | `exec`: `true` when arguments were cut off. Omitted otherwise |
@@ -43,6 +43,7 @@ Captured from a pod in a kind cluster, pretty-printed:
 | `request`, `target_pid`, `target_comm`, `success` | `ptrace`: `attach` or `seize` and the target. `target_comm` is omitted if the target is gone |
 | `module`, `taints`, `success` | `module`: module name (empty on failure) and taint flags |
 | `name`, `flags`, `fd` | `memfd`: requested name and flags, and the new fd or a negative errno |
+| `fd`, `flags`, `namespaces`, `success`, `errno` | `setns`: the namespace fd, the requested namespace type flags, their names (`any` when flags is 0), whether the call succeeded, and the negative errno of a failed call |
 | `process.pid`, `tid`, `ppid` | Process, thread and parent ids in the agent's PID namespace |
 | `process.uid`, `gid` | Real user and group ids |
 | `process.comm` | Task name, up to 15 bytes |
@@ -61,6 +62,7 @@ These examples come from [probes.ndjson](https://github.com/Kayd-06/kernelwatch/
 {"type":"ptrace","request":"attach","target_pid":4242,"target_comm":"frontend","success":true}
 {"type":"module","module":"diamorphine","taints":4096,"success":true}
 {"type":"memfd","name":"stage2","flags":1,"fd":3}
+{"type":"setns","fd":5,"flags":1073741824,"namespaces":["net"],"success":true}
 ```
 
 - Invalid UTF-8 in names, paths and arguments is replaced with U+FFFD.
@@ -88,3 +90,9 @@ Unless `--watch-path` is given, `open` events are captured for these prefixes pl
 ## Enforced events
 
 Events attached to an [enforced alert](enforcement.md#alerts) come from the LSM hooks. `filename` is the resolved path, `dfd` is `-100`, and `exec` events carry no arguments.
+
+## setns events
+
+A `setns` event is emitted for every `setns` call, successful or not. `flags` is the namespace type passed to the call, and `namespaces` lists the matching types: `mnt`, `cgroup`, `uts`, `ipc`, `user`, `pid`, `net` and `time`, or `any` when the flags are 0 and the type comes from the fd. Failed calls carry `success: false` and the negative `errno`.
+
+Unlike `namespace-escape-tool`, which matches the process name of `nsenter`, `chroot` or `unshare`, the `container-setns` rule sees the syscall itself, so renaming the tool does not hide it. Container runtimes join namespaces with `setns` while starting containers, so processes whose name starts with `runc`, `containerd`, `crio` or `crun` are excepted.

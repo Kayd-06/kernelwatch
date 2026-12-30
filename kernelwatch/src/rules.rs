@@ -73,10 +73,11 @@ pub enum EventType {
     Ptrace,
     Module,
     Memfd,
+    Setns,
 }
 
 impl EventType {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Exec,
         Self::Open,
         Self::Connect,
@@ -84,6 +85,7 @@ impl EventType {
         Self::Ptrace,
         Self::Module,
         Self::Memfd,
+        Self::Setns,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -95,6 +97,7 @@ impl EventType {
             Self::Ptrace => "ptrace",
             Self::Module => "module",
             Self::Memfd => "memfd",
+            Self::Setns => "setns",
         }
     }
 
@@ -107,6 +110,7 @@ impl EventType {
             EventBody::Ptrace { .. } => Self::Ptrace,
             EventBody::Module { .. } => Self::Module,
             EventBody::Memfd { .. } => Self::Memfd,
+            EventBody::Setns { .. } => Self::Setns,
         }
     }
 }
@@ -183,6 +187,7 @@ enum Field {
     Success,
     Module,
     Name,
+    Namespaces,
 }
 
 #[derive(PartialEq, Eq)]
@@ -236,6 +241,7 @@ const FIELDS: &[(&str, Field)] = &[
     ("success", Field::Success),
     ("module", Field::Module),
     ("name", Field::Name),
+    ("namespaces", Field::Namespaces),
 ];
 
 impl Field {
@@ -258,7 +264,7 @@ impl Field {
             Self::Uid => Ty::Int(u32::MAX),
             Self::DstPort => Ty::Int(u16::MAX.into()),
             Self::DstIp => Ty::Ip,
-            Self::Args => Ty::List,
+            Self::Args | Self::Namespaces => Ty::List,
             Self::ArgsTruncated => Ty::Bool,
             Self::OldUid => Ty::Int(u32::MAX),
             Self::NewUid => Ty::Int(u32::MAX),
@@ -297,9 +303,10 @@ impl Field {
             Self::Request => t == EventType::Ptrace,
             Self::TargetPid => t == EventType::Ptrace,
             Self::TargetComm => t == EventType::Ptrace,
-            Self::Success => matches!(t, EventType::Ptrace | EventType::Module),
+            Self::Success => matches!(t, EventType::Ptrace | EventType::Module | EventType::Setns),
             Self::Module => t == EventType::Module,
             Self::Name => t == EventType::Memfd,
+            Self::Namespaces => t == EventType::Setns,
             Self::Access => t == EventType::Open,
             Self::DstIp | Self::DstPort => t == EventType::Connect,
             _ => true,
@@ -429,9 +436,9 @@ impl Field {
                 _ => return None,
             },
             Self::Success => match b {
-                EventBody::Ptrace { success, .. } | EventBody::Module { success, .. } => {
-                    Val::Bool(*success)
-                }
+                EventBody::Ptrace { success, .. }
+                | EventBody::Module { success, .. }
+                | EventBody::Setns { success, .. } => Val::Bool(*success),
                 _ => return None,
             },
             Self::Module => match b {
@@ -440,6 +447,10 @@ impl Field {
             },
             Self::Name => match b {
                 EventBody::Memfd { name, .. } => Val::Str(name.into()),
+                _ => return None,
+            },
+            Self::Namespaces => match b {
+                EventBody::Setns { namespaces, .. } => Val::List(namespaces),
                 _ => return None,
             },
             Self::DstPort => match b {
@@ -1335,7 +1346,7 @@ pub(crate) mod tests {
     #[test]
     fn builtin_rules_compile_and_are_bounded() {
         let rs = RuleSet::builtin();
-        assert_eq!(rs.rules.len(), 20);
+        assert_eq!(rs.rules.len(), 21);
         let (prefixes, unbounded) = rs.watch_prefixes();
         assert!(unbounded.is_empty(), "{unbounded:?}");
         assert!(prefixes.iter().any(|p| p == "/etc/"));

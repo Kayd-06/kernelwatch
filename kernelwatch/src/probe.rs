@@ -57,7 +57,7 @@ const fn sys(
     }
 }
 
-const PROBES: [Probe; 27] = [
+const PROBES: [Probe; 29] = [
     Probe {
         program: "on_exec",
         category: "sched",
@@ -126,6 +126,8 @@ const PROBES: [Probe; 27] = [
     },
     sys("on_module_exit", "sys_exit_init_module", RET),
     sys("on_module_exit", "sys_exit_finit_module", RET),
+    sys("on_setns", "sys_enter_setns", &[("fd", 16), ("flags", 24)]),
+    sys("on_setns_exit", "sys_exit_setns", RET),
 ];
 
 /// Checks a tracefs `format` file against the offsets the probes assume.

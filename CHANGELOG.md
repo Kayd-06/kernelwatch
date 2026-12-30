@@ -4,6 +4,10 @@ All notable changes to kernelwatch are recorded here. The format follows [Keep a
 
 ## [Unreleased]
 
+### Added
+
+- A `setns` probe that reports the requested namespace types and whether the call succeeded, and the `container-setns` rule (#12).
+
 ## [0.2.0] - 2026-12-30
 
 ### Added
