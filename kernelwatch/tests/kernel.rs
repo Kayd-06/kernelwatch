@@ -1338,3 +1338,37 @@ async fn setuid_chmod_syscalls_are_captured() {
     );
     fs::remove_dir_all(&dir).unwrap();
 }
+
+#[tokio::test]
+#[ignore = "needs root; run with cargo xtask test-ebpf"]
+async fn setns_calls_are_captured() {
+    use std::os::fd::AsRawFd;
+    let mut probes = attach();
+    let me = std::process::id();
+    let ns = fs::File::open("/proc/self/ns/uts").unwrap();
+    // SAFETY: `ns` is an open namespace fd.
+    let ret = unsafe { libc::syscall(libc::SYS_setns, ns.as_raw_fd(), libc::CLONE_NEWUTS) };
+    assert_eq!(ret, 0);
+    // A bad fd fails with EBADF.
+    let ret = unsafe { libc::syscall(libc::SYS_setns, -1, libc::CLONE_NEWNET) };
+    assert_eq!(ret, -1);
+
+    let is_setns = |e: &RawEvent| e.pid == me && matches!(e.body, EventBody::Setns { .. });
+    let seen = collect_until(&mut probes, |s| {
+        s.iter().filter(|e| is_setns(e)).count() >= 2
+    })
+    .await;
+    let events: Vec<_> = seen.iter().filter(|e| is_setns(e)).collect();
+    for e in &events {
+        println!("{}", serde_json::to_string(e).unwrap());
+    }
+    assert_eq!(events.len(), 2, "{events:?}");
+    assert!(
+        matches!(&events[0].body, EventBody::Setns { fd, flags, namespaces, success, errno }
+        if *fd == ns.as_raw_fd() && *flags == libc::CLONE_NEWUTS as u32 && namespaces == &["uts"] && *success && errno.is_none())
+    );
+    assert!(
+        matches!(&events[1].body, EventBody::Setns { fd, namespaces, success, errno, .. }
+        if *fd == -1 && namespaces == &["net"] && !*success && *errno == Some(-libc::EBADF))
+    );
+}

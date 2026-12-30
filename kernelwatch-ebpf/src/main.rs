@@ -599,6 +599,67 @@ pub fn on_chmod_exit(ctx: TracePointContext) -> u32 {
     0
 }
 
+/// Arguments of a `setns` call, kept until it returns.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SetnsCall {
+    fd: i32,
+    nstype: u32,
+}
+
+#[map]
+static SETNS: LruHashMap<u64, SetnsCall> = LruHashMap::with_max_entries(4096, 0);
+
+#[tracepoint]
+pub fn on_setns(ctx: TracePointContext) -> u32 {
+    if foreign() {
+        return 0;
+    }
+    // SAFETY: fixed offsets of `syscalls:sys_enter_setns`.
+    if let (Ok(fd), Ok(nstype)) = (unsafe { ctx.read_at::<u64>(16) }, unsafe {
+        ctx.read_at::<u64>(24)
+    }) {
+        let _ = SETNS.insert(
+            &bpf_get_current_pid_tgid(),
+            &SetnsCall {
+                fd: fd as i32,
+                nstype: nstype as u32,
+            },
+            0,
+        );
+    }
+    0
+}
+
+/// Reports the namespace type and whether the call succeeded.
+#[tracepoint]
+pub fn on_setns_exit(ctx: TracePointContext) -> u32 {
+    let id = bpf_get_current_pid_tgid();
+    // SAFETY: the value is copied out before removal; `ret` is at offset 16.
+    let Some(call) = (unsafe { SETNS.get(&id) }).copied() else {
+        return 0;
+    };
+    let _ = SETNS.remove(&id);
+    let Ok(ret) = (unsafe { ctx.read_at::<i64>(16) }) else {
+        return 0;
+    };
+    let Some(mut entry) = EVENTS.reserve::<SetnsEvent>(0) else {
+        count_drop();
+        return 0;
+    };
+    let ev = entry.as_mut_ptr();
+    // SAFETY: `ev` is a live reservation.
+    unsafe {
+        fill_header(addr_of_mut!((*ev).header), KIND_SETNS);
+        addr_of_mut!((*ev).fd).write(call.fd);
+        addr_of_mut!((*ev).nstype).write(call.nstype);
+        addr_of_mut!((*ev).ret).write(ret as i32);
+        addr_of_mut!((*ev)._pad).write(0);
+    }
+    entry.submit(0);
+    0
+}
+
 #[inline(always)]
 fn emit_module(ret: i32, taints: u32, name: *const u8) {
     let Some(mut entry) = EVENTS.reserve::<ModuleEvent>(0) else {

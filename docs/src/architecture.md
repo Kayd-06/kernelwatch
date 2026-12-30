@@ -12,7 +12,7 @@ flowchart LR
         LPM -->|match only| RB
         EXEC --> RB
         CONN --> RB
-        MORE["cred, ptrace, module, memfd, chmod<br/>tracepoints"] --> RB
+        MORE["cred, ptrace, module, memfd, chmod, setns<br/>tracepoints"] --> RB
     end
     subgraph Agent["Userspace (kernelwatch)"]
         DEC["Decode"]
@@ -51,6 +51,7 @@ flowchart LR
 | `module` | `module:module_load`, exit of `init_module` and `finit_module` | Loaded modules by name, and failed attempts. Skipped on kernels without module support |
 | `memfd` | Entry and exit of `memfd_create` | Creation of an anonymous memory file |
 | `chmod` | Entry and exit of `chmod` (x86_64), `fchmod`, `fchmodat` and `fchmodat2` (Linux 6.6+) | Successful calls that set the setuid or setgid bit |
+| `setns` | Entry and exit of `setns` | Joining a namespace, with the requested type and result |
 
 The path filter is an LPM trie in the kernel, so an unmatched open costs one map lookup and never reaches userspace. If the path is not in memory yet when the syscall starts, the probe retries on `sys_exit_openat` (or `sys_exit_open`). At startup the agent checks each tracepoint layout against tracefs and reads kernel struct offsets from BTF. Every probe is a tracepoint; there are no kprobes. The agent also holds one perf counter per CPU for each syscall probe, because some 7.0 and 7.1 kernels (Ubuntu bug 2170225) otherwise run those probes on CPU 0 only.
 

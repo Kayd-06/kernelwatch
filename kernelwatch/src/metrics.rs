@@ -29,8 +29,8 @@ use tokio::net::TcpListener;
 const BUCKETS_US: [u64; 11] = [
     10, 25, 50, 100, 250, 500, 1_000, 5_000, 10_000, 50_000, 250_000,
 ];
-const TYPES: [&str; 8] = [
-    "exec", "open", "connect", "cred", "ptrace", "module", "memfd", "chmod",
+const TYPES: [&str; 9] = [
+    "exec", "open", "connect", "cred", "ptrace", "module", "memfd", "chmod", "setns",
 ];
 
 const ENFORCEMENT_STATES: [&str; 4] = ["off", "enforce", "dry_run", "unavailable"];
@@ -39,7 +39,7 @@ type StatsFn = Box<dyn Fn() -> Stats + Send + Sync>;
 
 #[derive(Default)]
 pub struct Metrics {
-    events: [AtomicU64; 8],
+    events: [AtomicU64; TYPES.len()],
     dropped: AtomicU64,
     alerts: Mutex<BTreeMap<(String, &'static str), u64>>,
     rules: AtomicU64,
@@ -399,7 +399,7 @@ mod tests {
             "kernelwatch_events_dropped_total 5",
             "kernelwatch_alerts_total{rule_id=\"shell-in-container\",severity=\"medium\"} 1",
             "kernelwatch_alerts_total{rule_id=\"read-shadow\",severity=\"high\"} 0",
-            "kernelwatch_rules_loaded 21",
+            "kernelwatch_rules_loaded 22",
             "kernelwatch_pods_tracked 0",
             "kernelwatch_enforcement_state{state=\"off\"} 1",
             "kernelwatch_enforcement_decisions_total{action=\"block\"} 0",
@@ -414,6 +414,30 @@ mod tests {
         }
         assert!(out.contains("kernelwatch_build_info{version="));
         assert!(!out.contains("web-7d9f"));
+    }
+
+    #[test]
+    fn counts_chmod_and_setns_events() {
+        use crate::event::EventBody;
+        let m = Metrics::default();
+        m.event(&EventBody::Chmod {
+            syscall: "fchmodat".into(),
+            filename: "/tmp/x".into(),
+            fd: -100,
+            mode: "04755".into(),
+            setuid: true,
+            setgid: false,
+        });
+        m.event(&EventBody::Setns {
+            fd: 5,
+            flags: 0,
+            namespaces: vec!["any".into()],
+            success: true,
+            errno: None,
+        });
+        let out = m.render();
+        assert!(out.contains(r##"kernelwatch_events_total{type="chmod"} 1"##));
+        assert!(out.contains(r##"kernelwatch_events_total{type="setns"} 1"##));
     }
 
     async fn get(addr: SocketAddr, path: &str) -> String {

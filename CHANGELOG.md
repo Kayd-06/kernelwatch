@@ -8,6 +8,8 @@ All notable changes to kernelwatch are recorded here. The format follows [Keep a
 
 - Probes for `chmod`, `fchmod`, `fchmodat` and `fchmodat2` that report successful calls setting the setuid or setgid bit as `chmod` events, and the `setuid-bit-set` rule (#10).
 
+- A `setns` probe that reports the requested namespace types and whether the call succeeded, and the `container-setns` rule (#12).
+
 ## [0.2.0] - 2026-12-30
 
 ### Added

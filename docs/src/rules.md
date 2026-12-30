@@ -29,7 +29,7 @@ rules:
 | `id` | yes | Unique. Letters, digits, `-`, `_` and `.` |
 | `description` | yes | Text shown in alerts |
 | `severity` | yes | `low`, `medium`, `high` or `critical` |
-| `type` | yes | `exec`, `open`, `connect`, `cred`, `ptrace`, `module`, `memfd` or `chmod` |
+| `type` | yes | `exec`, `open`, `connect`, `cred`, `ptrace`, `module`, `memfd`, `chmod` or `setns` |
 | `match` | yes | Condition that triggers the rule |
 | `action` | no | `alert` (default), `block` or `kill`. See [Enforcement](enforcement.md) |
 | `except` | no | Condition that suppresses the rule |
@@ -52,6 +52,7 @@ Durations use `ms`, `s`, `m` or `h`. `0` disables deduplication. Unknown keys ar
 | `module` | `module`, `success` (bool) |
 | `memfd` | `name` |
 | `chmod` | `syscall`, `filename`, `mode`, `setuid`, `setgid` |
+| `setns` | `namespaces` (list), `success` |
 
 - `args` matches when any single argument matches. `cmdline` is all arguments joined by spaces.
 - `access` is `write` for `O_WRONLY`, `O_RDWR`, `O_CREAT` or `O_TRUNC`.

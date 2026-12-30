@@ -266,3 +266,15 @@ rules:
             - {field: setgid, equals: true}
     except:
       {field: comm, prefix: [dpkg, rpm, apt, pacman]}
+
+  - id: container-setns
+    description: Container process joined a namespace with setns
+    severity: high
+    type: setns
+    mitre: [T1611]
+    match:
+      all:
+        - {field: scope, in: [pod, container]}
+        - {field: success, equals: true}
+    except:
+      {field: comm, prefix: [runc, containerd, crio, crun]}

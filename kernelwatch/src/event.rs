@@ -113,6 +113,19 @@ pub enum EventBody {
         setuid: bool,
         setgid: bool,
     },
+    /// A `setns` call.
+    Setns {
+        /// The namespace fd.
+        fd: i32,
+        /// The requested namespace type flags.
+        flags: u32,
+        /// The requested types, e.g. `["mnt", "pid"]`; `["any"]` when flags is 0.
+        namespaces: Vec<String>,
+        success: bool,
+        /// The negative errno of a failed call.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        errno: Option<i32>,
+    },
 }
 
 fn is_false(b: &bool) -> bool {
@@ -236,8 +249,39 @@ impl EventBody {
                     format!("{syscall} {filename} mode {mode}")
                 }
             }
+            Self::Setns {
+                fd,
+                namespaces,
+                success,
+                errno,
+                ..
+            } => {
+                let res = match (success, errno) {
+                    (true, _) => String::new(),
+                    (false, Some(e)) => format!(" failed ({e})"),
+                    (false, None) => " failed".into(),
+                };
+                format!("fd {fd} {}{res}", namespaces.join("|"))
+            }
         }
     }
+}
+
+/// Names of the namespace types in `setns` flags. Unknown bits are kept as hex.
+pub fn ns_names(flags: u32) -> Vec<String> {
+    if flags == 0 {
+        return vec!["any".into()];
+    }
+    let mut names: Vec<String> = NS_TYPES
+        .iter()
+        .filter(|(bit, _)| flags & bit != 0)
+        .map(|(_, n)| n.to_string())
+        .collect();
+    let known = NS_TYPES.iter().fold(0, |acc, (bit, _)| acc | bit);
+    if flags & !known != 0 {
+        names.push(format!("{:#x}", flags & !known));
+    }
+    names
 }
 
 /// Splits a NUL-separated argument block. Returns the arguments and whether
@@ -286,6 +330,7 @@ unsafe impl Wire for ModuleEvent {}
 unsafe impl Wire for MemfdEvent {}
 unsafe impl Wire for EnforceEvent {}
 unsafe impl Wire for ChmodEvent {}
+unsafe impl Wire for SetnsEvent {}
 
 fn read<T: Wire>(bytes: &[u8]) -> T {
     assert_eq!(bytes.len(), size_of::<T>());
@@ -506,6 +551,19 @@ impl RawEvent {
                     },
                 )
             }
+            KIND_SETNS => {
+                let e: SetnsEvent = read(bytes);
+                Self::from_header(
+                    &e.header,
+                    EventBody::Setns {
+                        fd: e.fd,
+                        flags: e.nstype,
+                        namespaces: ns_names(e.nstype),
+                        success: e.ret == 0,
+                        errno: (e.ret != 0).then_some(e.ret),
+                    },
+                )
+            }
             KIND_MEMFD => {
                 let e: MemfdEvent = read(bytes);
                 Self::from_header(
@@ -672,6 +730,19 @@ impl RawEvent {
                 fd: *fd,
                 _pad: 0,
                 filename: fixed(filename),
+            }),
+            EventBody::Setns {
+                fd,
+                flags,
+                success,
+                errno,
+                ..
+            } => write(&SetnsEvent {
+                header: header(KIND_SETNS),
+                fd: *fd,
+                nstype: *flags,
+                ret: if *success { 0 } else { errno.unwrap_or(-1) },
+                _pad: 0,
             }),
         }
     }

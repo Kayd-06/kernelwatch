@@ -58,7 +58,7 @@ const fn sys(
     }
 }
 
-const PROBES: [Probe; 31] = [
+const PROBES: [Probe; 33] = [
     Probe {
         program: "on_exec",
         category: "sched",
@@ -143,6 +143,8 @@ const PROBES: [Probe; 31] = [
         "sys_enter_fchmodat2",
         &[("dfd", 16), ("filename", 24), ("mode", 32)],
     ),
+    sys("on_setns", "sys_enter_setns", &[("fd", 16), ("flags", 24)]),
+    sys("on_setns_exit", "sys_exit_setns", RET),
 ];
 
 /// Exit tracepoints that finish a chmod-family call.

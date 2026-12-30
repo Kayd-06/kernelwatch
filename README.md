@@ -30,7 +30,7 @@ flowchart LR
         LPM -->|match only| RB
         EXEC --> RB
         CONN --> RB
-        MORE["cred, ptrace, module, memfd, chmod<br/>tracepoints"] --> RB
+        MORE["cred, ptrace, module, memfd, chmod, setns<br/>tracepoints"] --> RB
     end
     subgraph Agent["Userspace (kernelwatch)"]
         DEC["Decode"]
@@ -69,6 +69,7 @@ flowchart LR
 | `module` | `module:module_load`, exit of `init_module` and `finit_module` | Loaded modules by name, and failed attempts. Skipped on kernels without module support |
 | `memfd` | Entry and exit of `memfd_create` | Creation of an anonymous memory file |
 | `chmod` | Entry and exit of `chmod` (x86_64), `fchmod`, `fchmodat` and `fchmodat2` (Linux 6.6+) | Successful calls that set the setuid or setgid bit |
+| `setns` | Entry and exit of `setns` | Joining a namespace, with the requested type and result |
 
 The path filter is an LPM trie in the kernel, so an unmatched open costs one map lookup and never reaches userspace. If the path is not in memory yet when the syscall starts, the probe retries on `sys_exit_openat` (or `sys_exit_open`). At startup the agent checks each tracepoint layout against tracefs and reads kernel struct offsets from BTF. Every probe is a tracepoint; there are no kprobes. The agent also holds one perf counter per CPU for each syscall probe, because some 7.0 and 7.1 kernels (Ubuntu bug 2170225) otherwise run those probes on CPU 0 only.
 
@@ -229,7 +230,7 @@ Captured from a pod in a kind cluster, pretty-printed:
 | Field | Description |
 | --- | --- |
 | `time` | RFC 3339 UTC timestamp |
-| `type` | `exec`, `connect`, `open`, `cred`, `ptrace`, `module`, `memfd` or `chmod` |
+| `type` | `exec`, `connect`, `open`, `cred`, `ptrace`, `module`, `memfd`, `chmod` or `setns` |
 | `filename` | `exec` and `open`: path, truncated at 255 bytes |
 | `args` | `exec`: up to 16 arguments within 1024 bytes, including `argv[0]`. Omitted when empty, as in older recordings |
 | `args_truncated` | `exec`: `true` when arguments were cut off. Omitted otherwise |
@@ -241,6 +242,7 @@ Captured from a pod in a kind cluster, pretty-printed:
 | `module`, `taints`, `success` | `module`: module name (empty on failure) and taint flags |
 | `name`, `flags`, `fd` | `memfd`: requested name and flags, and the new fd or a negative errno |
 | `syscall`, `filename`, `fd`, `mode`, `setuid`, `setgid` | `chmod`: the call (`chmod`, `fchmod`, `fchmodat` or `fchmodat2`), the path (empty for `fchmod`), the fd (`fchmod`) or directory fd, the requested mode in octal, and which of the setuid and setgid bits it sets |
+| `fd`, `flags`, `namespaces`, `success`, `errno` | `setns`: the namespace fd, the requested namespace type flags, their names (`any` when flags is 0), whether the call succeeded, and the negative errno of a failed call |
 | `process.pid`, `tid`, `ppid` | Process, thread and parent ids in the agent's PID namespace |
 | `process.uid`, `gid` | Real user and group ids |
 | `process.comm` | Task name, up to 15 bytes |
@@ -265,7 +267,7 @@ rules:
   - id: curl-outside-cluster
     description: curl in a pod connected outside the cluster network
     severity: medium       # low | medium | high | critical
-    type: connect          # exec | open | connect | cred | ptrace | module | memfd | chmod
+    type: connect          # exec | open | connect | cred | ptrace | module | memfd | chmod | setns
     mitre: [T1105]
     dedup_window: 5m
     match:
@@ -296,6 +298,7 @@ rules:
 | `module` | `module`, `success` |
 | `memfd` | `name` |
 | `chmod` | `syscall`, `filename`, `mode`, `setuid`, `setgid` |
+| `setns` | `namespaces` (list), `success` |
 
 `args_contains`, `args_glob` and `args_regex` are shorthand for the same operators on `args`. Regexes use Rust syntax, run in linear time, are compiled at load, and are limited to 1024 bytes of pattern and 1 MiB compiled.
 
@@ -325,6 +328,7 @@ rules:
 | `shell-outbound-connection` | medium | connect | A shell process itself opens a TCP connection |
 | `netcat-in-container` | high | exec | `nc`, `ncat` or `socat` starts in a container |
 | `namespace-escape-tool` | critical | exec | `nsenter`, `chroot` or `unshare` runs in a container |
+| `container-setns` | high | setns | Container process joined a namespace with setns |
 | `cloud-metadata-access` | medium | connect | A container connects to the instance metadata address |
 | `exec-from-tmp` | medium | exec | A binary runs from `/tmp`, `/var/tmp` or `/dev/shm` in a container |
 | `reverse-shell` | critical | exec | Arguments match a reverse shell pattern for bash, `nc`, `socat` or an interpreter |
