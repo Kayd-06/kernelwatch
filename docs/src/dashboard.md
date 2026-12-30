@@ -57,7 +57,7 @@ Process names and paths are chosen by the processes being watched. The page inse
 
 ## Notes
 
-- The rate charts cover `exec`, `open` and `connect`. The other types appear in the stream under the **other** filter and are counted together as `events.other` in `/api/stats`.
-- Each `history` entry in `/api/stats` is `[exec, open, connect, alerts]`.
+- The rate charts cover `exec`, `open`, `connect`, alerts and **other**. The other channel totals `cred`, `ptrace`, `module` and `memfd` events and shows each type's count below its 60-second trace. Hovering or focusing one of those counts overlays that type's own trace; clicking it filters the event stream to that type, and clicking it again clears the filter. Clicking a channel filters the stream to that channel's type.
+- Each `history` entry in `/api/stats` is `[exec, open, connect, alerts, other, cred, ptrace, module, memfd]`. The first four values keep their earlier meaning. `/api/stats` also reports `events.cred`, `events.ptrace`, `events.module` and `events.memfd` next to `events.other`.
 - The TUI connects over plain HTTP to a `host:port` or `http://host[:port]` address. `--connect https://host[:port]` uses HTTPS, for example through a TLS reverse proxy, and checks the certificate against the system roots (or the roots in `SSL_CERT_FILE`/`SSL_CERT_DIR`). There is no option to skip certificate verification.
 - If the default port is taken, the agent logs a warning and runs without the dashboard.

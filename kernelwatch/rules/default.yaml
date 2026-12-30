@@ -252,3 +252,29 @@ rules:
         - {field: scope, in: [pod, container]}
         - {field: comm, equals: chmod}
         - {args_regex: ['^0*[2-7][0-7]{3}$', '(^|,)[ugoa]*[+=][rwxXstugo]*s']}
+
+  - id: setuid-bit-set
+    description: setuid or setgid bit set through a chmod-family syscall inside a container
+    severity: high
+    type: chmod
+    mitre: [T1548.001]
+    match:
+      all:
+        - {field: scope, in: [pod, container]}
+        - any:
+            - {field: setuid, equals: true}
+            - {field: setgid, equals: true}
+    except:
+      {field: comm, prefix: [dpkg, rpm, apt, pacman]}
+
+  - id: container-setns
+    description: Container process joined a namespace with setns
+    severity: high
+    type: setns
+    mitre: [T1611]
+    match:
+      all:
+        - {field: scope, in: [pod, container]}
+        - {field: success, equals: true}
+    except:
+      {field: comm, prefix: [runc, containerd, crio, crun]}

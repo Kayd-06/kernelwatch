@@ -6,6 +6,12 @@ All notable changes to kernelwatch are recorded here. The format follows [Keep a
 
 ### Added
 
+- Probes for `chmod`, `fchmod`, `fchmodat` and `fchmodat2` that report successful calls setting the setuid or setgid bit as `chmod` events, and the `setuid-bit-set` rule (#10).
+
+- A `setns` probe that reports the requested namespace types and whether the call succeeded, and the `container-setns` rule (#12).
+
+- The dashboard shows a channel for cred, ptrace, module and memfd events, with per-type counts and history (#9).
+
 - `kernelwatch tui --connect https://host[:port]` connects to a dashboard over HTTPS (#11).
 
 ## [0.2.0] - 2026-12-30
