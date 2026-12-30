@@ -80,7 +80,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: azure/setup-helm@v4
+      - uses: azure/setup-helm@v5
       - run: hack/check-chart.sh
       - run: shellcheck examples/kind-demo/run.sh bench/rules.sh hack/build-docs.sh hack/install-docs-tools.sh
 
@@ -90,7 +90,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      - uses: azure/setup-helm@v4
+      - uses: azure/setup-helm@v5
       - uses: docker/setup-buildx-action@v4
       - uses: docker/build-push-action@v7
         with:
