@@ -1,0 +1,12 @@
+date: 2026-12-30
+kernel: 6.12.115+ x86_64
+os: Debian GNU/Linux 13 (trixie)
+cpu: Intel(R) Xeon(R) Processor
+vcpus: 8
+memory: 16 GiB
+virtualization: container-other (hypervisor flag present; /dev/kvm absent)
+pid namespace: nested (inode 4026532353)
+rustc: 1.101.0
+cc: cc 14.2.0
+main commit: 952d0a5
+v0.2.0 binary: built from 14653d3
