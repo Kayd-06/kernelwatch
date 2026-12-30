@@ -4,6 +4,7 @@
 pub mod api;
 pub mod btf;
 pub mod cgroup;
+pub mod crd;
 pub mod enforce;
 pub mod engine;
 pub mod event;
@@ -11,6 +12,7 @@ pub mod filter;
 pub mod kube;
 pub mod metrics;
 pub mod pipeline;
+pub mod policy;
 pub mod probe;
 pub mod procfs;
 pub mod redact;

@@ -3,6 +3,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use kernelwatch::{
     api::{self, Hub},
     cgroup::CgroupIndex,
+    crd,
     enforce::{Mode, Outcome, Policy},
     engine::{Alert, Engine},
     event::Scope,
@@ -11,6 +12,7 @@ use kernelwatch::{
     kube::{PodIndex, PodInfo, watch_node},
     metrics::{self, Metrics},
     pipeline::{Pipeline, emit},
+    policy::{self, PolicyStore, detect_pod_namespace, spawn_policy_watchers},
     probe::{Probes, epoch_offset_ns, monotonic_ns},
     redact::{redact_alert, redact_body},
     replay::{Record, replay_into},
@@ -144,12 +146,40 @@ struct Cli {
     /// original arguments. Recordings written by --record are not redacted.
     #[arg(long)]
     redact_args: bool,
+
+    /// Watch KernelwatchPolicy and ClusterKernelwatchPolicy CRDs in Kubernetes.
+    #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+    watch_policies: bool,
+
+    /// Lease name used to elect the single agent pod that updates policy status.
+    #[arg(long, default_value = policy::DEFAULT_LEASE_NAME)]
+    policy_lease_name: String,
+
+    /// Namespace of the agent pod (used for the status-writer Lease).
+    #[arg(long, env = "POD_NAMESPACE")]
+    pod_namespace: Option<String>,
+
+    /// Name of the agent pod (used as the Lease holder identity).
+    #[arg(long, env = "POD_NAME")]
+    pod_name: Option<String>,
 }
 
 #[derive(Subcommand)]
 enum Command {
     /// Open the terminal dashboard.
     Tui(TuiArgs),
+    /// Print or write the KernelwatchPolicy and ClusterKernelwatchPolicy CRDs.
+    Crds(CrdsArgs),
+}
+
+#[derive(Args)]
+struct CrdsArgs {
+    /// Write the generated CRD YAML files into DIR instead of printing to stdout.
+    #[arg(long, value_name = "DIR")]
+    out_dir: Option<PathBuf>,
+    /// Write the generated CRD YAML files into deploy/helm/kernelwatch/crds.
+    #[arg(long, conflicts_with = "out_dir")]
+    write: bool,
 }
 
 #[derive(Args)]
@@ -250,8 +280,10 @@ async fn start_ui<W: Write>(cli: &Cli, sink: &mut Sink<'_, W>) -> Result<()> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let mut cli = Cli::parse();
-    if let Some(Command::Tui(args)) = cli.command.take() {
-        return run_tui(args).await;
+    match cli.command.take() {
+        Some(Command::Tui(args)) => return run_tui(args).await,
+        Some(Command::Crds(args)) => return run_crds(args),
+        None => {}
     }
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -308,6 +340,7 @@ async fn main() -> Result<()> {
         }
         None => None,
     };
+    let base_rules = rules.clone();
     let engine = (cli.output != Output::Events).then(|| {
         tracing::info!(rules = rules.rules.len(), "detection rules loaded");
         let e = Engine::new(rules);
@@ -341,6 +374,9 @@ async fn main() -> Result<()> {
             let input = File::open(path).with_context(|| format!("open {}", path.display()))?;
             let filter = (!cli.watch_paths.is_empty()).then_some(&filter);
             let pods = PodIndex::default();
+            if let Some(engine) = sink.engine.as_mut() {
+                engine.set_pods(pods.clone());
+            }
             sink.metrics = Arc::new(Metrics::new(pods.clone(), None));
             start_ui(&cli, &mut sink).await?;
             let speed = if sink.hub.is_some() {
@@ -377,7 +413,7 @@ async fn main() -> Result<()> {
             }
             result
         }
-        None => live(&cli, &filter, source, &mut sink).await,
+        None => live(&cli, &filter, base_rules, source, &mut sink).await,
     };
     if let Some(hook) = sink.hook.take() {
         let s = hook.shutdown(Duration::from_secs(10)).await;
@@ -526,8 +562,61 @@ impl<W: Write> Sink<'_, W> {
     }
 }
 
+fn run_crds(args: CrdsArgs) -> Result<()> {
+    let dir = if args.write {
+        Some(PathBuf::from("deploy/helm/kernelwatch/crds"))
+    } else {
+        args.out_dir
+    };
+    let yamls = crd::crd_yamls();
+    if let Some(dir) = dir {
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("create CRD directory {}", dir.display()))?;
+        for (name, yaml) in yamls {
+            let path = dir.join(name);
+            std::fs::write(&path, yaml).with_context(|| format!("write CRD {}", path.display()))?;
+            eprintln!("wrote {}", path.display());
+        }
+    } else {
+        for (i, (_, yaml)) in yamls.iter().enumerate() {
+            if i > 0 {
+                println!("---");
+            }
+            print!("{yaml}");
+        }
+    }
+    Ok(())
+}
+
+fn apply_merged_rules(
+    cli: &Cli,
+    base: &RuleSet,
+    policies: &PolicyStore,
+    probes: &mut Probes,
+    engine: &mut Engine,
+    metrics: &Metrics,
+    hub: Option<&Hub>,
+) -> Result<()> {
+    let merged = policies.merge(base);
+    probes.set_filter(&build_filter(cli, &merged)?)?;
+    tracing::info!(
+        rules = merged.rules.len(),
+        policies = policies.policy_count(),
+        "detection rules updated"
+    );
+    engine.replace(merged);
+    metrics.set_rules(engine);
+    if let Some(hub) = hub {
+        hub.set_rules(engine);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn reload(
     cli: &Cli,
+    base: &mut RuleSet,
+    policies: &PolicyStore,
     source: &mut String,
     probes: &mut Probes,
     engine: &mut Engine,
@@ -542,13 +631,8 @@ fn reload(
         // Remember rejected content too, so it is reported once.
         source.clone_from(&text);
         let rules = RuleSet::parse(&text)?;
-        probes.set_filter(&build_filter(cli, &rules)?)?;
-        tracing::info!(rules = rules.rules.len(), "detection rules reloaded");
-        engine.replace(rules);
-        metrics.set_rules(engine);
-        if let Some(hub) = hub {
-            hub.set_rules(engine);
-        }
+        *base = rules;
+        apply_merged_rules(cli, base, policies, probes, engine, metrics, hub)?;
         anyhow::Ok(())
     })();
     if let Err(e) = result {
@@ -602,7 +686,15 @@ impl Enforcer {
         self.known.clear();
         for (id, _) in pipeline.cgroups.refresh()? {
             self.known.insert(id);
-            let mask = self.policy.cgroup_mask(&rules, &pipeline.workload_of(id));
+            let ev = pipeline.workload_of(id);
+            let labels = ev
+                .workload
+                .pod_uid
+                .as_deref()
+                .and_then(|u| pipeline.pods.labels(u));
+            let mask = self
+                .policy
+                .cgroup_mask_with_labels(&rules, &ev, labels.as_ref());
             if mask != [0; 4] {
                 out.insert(id, mask);
             }
@@ -669,6 +761,7 @@ impl Recorder {
 async fn live(
     cli: &Cli,
     filter: &PathFilter,
+    mut base_rules: RuleSet,
     mut source: String,
     sink: &mut Sink<'_, impl Write>,
 ) -> Result<()> {
@@ -696,10 +789,14 @@ async fn live(
         tokio::spawn(metrics::serve(listener, sink.metrics.clone()));
     }
     start_ui(cli, sink).await?;
+    let mut kube_connected = false;
     if cli.kube != KubeMode::Off {
         let node = node_name(cli);
         match watch_node(&node, pods.clone(), Duration::from_secs(10)).await {
-            Ok(()) => tracing::info!(%node, pods = pods.len(), "watching pods"),
+            Ok(()) => {
+                kube_connected = true;
+                tracing::info!(%node, pods = pods.len(), "watching pods");
+            }
             Err(e) if cli.kube == KubeMode::Auto => {
                 tracing::warn!("Kubernetes unavailable, continuing without pod metadata: {e:#}");
             }
@@ -746,6 +843,34 @@ async fn live(
             }
         }
     }
+    let policy_store = PolicyStore::new(probes.enforcing());
+    let mut policy_rx = if kube_connected && cli.watch_policies && cli.output != Output::Events {
+        match kube::Client::try_default().await {
+            Ok(client) => {
+                let pod_ns = detect_pod_namespace(cli.pod_namespace.as_deref());
+                let holder = cli.pod_name.clone().unwrap_or_else(|| node_name(cli));
+                tracing::info!(
+                    namespace = %pod_ns,
+                    lease = %cli.policy_lease_name,
+                    holder = %holder,
+                    "watching KernelwatchPolicy and ClusterKernelwatchPolicy resources"
+                );
+                Some(spawn_policy_watchers(
+                    client,
+                    policy_store.clone(),
+                    pod_ns,
+                    cli.policy_lease_name.clone(),
+                    holder,
+                ))
+            }
+            Err(e) => {
+                tracing::warn!("cannot start policy watchers: {e:#}");
+                None
+            }
+        }
+    } else {
+        None
+    };
     sink.metrics.set_ready(true);
     tracing::info!(prefixes = filter.entries().len(), "kernelwatch running");
 
@@ -757,10 +882,30 @@ async fn live(
             _ = sigterm.recv() => break,
             _ = sighup.recv() => {
                 if let Some(engine) = sink.engine.as_mut()
-                    && reload(cli, &mut source, &mut probes, engine, &sink.metrics, sink.hub.as_deref())
+                    && reload(cli, &mut base_rules, &policy_store, &mut source, &mut probes, engine, &sink.metrics, sink.hub.as_deref())
                     && probes.enforcing()
                 {
                     enforcer.install(cli, &mut probes, engine, &mut pipeline, &sink.metrics)?;
+                }
+                continue;
+            }
+            Ok(()) = async {
+                match policy_rx.as_mut() {
+                    Some(rx) => rx.changed().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                if let Some(engine) = sink.engine.as_mut() {
+                    match apply_merged_rules(cli, &base_rules, &policy_store, &mut probes, engine, &sink.metrics, sink.hub.as_deref()) {
+                        Ok(()) if probes.enforcing() => {
+                            enforcer.install(cli, &mut probes, engine, &mut pipeline, &sink.metrics)?;
+                        }
+                        Ok(()) => {}
+                        Err(e) => {
+                            sink.metrics.reload_failed();
+                            tracing::error!("failed to apply policy update: {e:#}");
+                        }
+                    }
                 }
                 continue;
             }
@@ -770,7 +915,7 @@ async fn live(
                 // Polling by content also follows Kubernetes ConfigMap symlink swaps.
                 if let (Some(path), Some(engine)) = (&cli.rules, sink.engine.as_mut())
                     && std::fs::read_to_string(path).is_ok_and(|t| t != source)
-                    && reload(cli, &mut source, &mut probes, engine, &sink.metrics, sink.hub.as_deref())
+                    && reload(cli, &mut base_rules, &policy_store, &mut source, &mut probes, engine, &sink.metrics, sink.hub.as_deref())
                     && probes.enforcing()
                 {
                     enforcer.install(cli, &mut probes, engine, &mut pipeline, &sink.metrics)?;

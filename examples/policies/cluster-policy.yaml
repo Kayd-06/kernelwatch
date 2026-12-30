@@ -1,0 +1,20 @@
+# Example cluster-scoped ClusterKernelwatchPolicy.
+# Applies to pods labeled security.kayd.dev/profile=strict in any namespace.
+apiVersion: kernelwatch.kayd.dev/v1alpha1
+kind: ClusterKernelwatchPolicy
+metadata:
+  name: strict-workload-guard
+spec:
+  selector:
+    matchLabels:
+      security.kayd.dev/profile: strict
+  rules:
+    - id: no-curl-download
+      description: curl executed in a strict-profile pod
+      severity: medium
+      type: exec
+      mitre: [T1105]
+      action: alert
+      match:
+        field: filename
+        suffix: /curl

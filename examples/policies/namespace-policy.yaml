@@ -1,0 +1,31 @@
+# Example namespaced KernelwatchPolicy.
+# Applies only to pods in the "payments" namespace matching app=checkout.
+apiVersion: kernelwatch.kayd.dev/v1alpha1
+kind: KernelwatchPolicy
+metadata:
+  name: checkout-guard
+  namespace: payments
+spec:
+  selector:
+    matchLabels:
+      app: checkout
+  dedupWindow: 30s
+  rules:
+    - id: no-shell-in-checkout
+      description: Shell spawned inside checkout pod
+      severity: high
+      type: exec
+      mitre: [T1059.004]
+      action: alert
+      match:
+        field: filename
+        in: [/bin/sh, /bin/bash, /bin/dash]
+    - id: block-shadow-read
+      description: Block reads of /etc/shadow (active when enforcement.enabled=true)
+      severity: critical
+      type: open
+      mitre: [T1003.008]
+      action: block
+      match:
+        field: filename
+        equals: /etc/shadow

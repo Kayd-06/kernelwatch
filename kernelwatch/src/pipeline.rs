@@ -114,6 +114,7 @@ mod tests {
                 name: "api".into(),
                 namespace: "prod".into(),
                 containers: HashMap::from([(CID.into(), "server".into())]),
+                labels: Default::default(),
             });
         }
         let raw = sample(EventBody::exec("/bin/sh"));

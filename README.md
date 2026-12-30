@@ -2,7 +2,7 @@
 
 kernelwatch is an eBPF runtime security agent for Kubernetes, written in Rust with [Aya](https://github.com/aya-rs/aya) and [kube-rs](https://github.com/kube-rs/kube). It works in the same space as Falco and Tetragon: probes in the kernel observe what processes do, and a userspace agent ties each event to the pod and container it came from.
 
-It traces process execution with arguments, outbound TCP connections, opens of sensitive files, credential changes, `ptrace`, kernel module loads and fileless execution, checks them against YAML detection rules, and writes events and alerts as newline-delimited JSON. Alerts can also go to a webhook. A built-in web dashboard and a terminal UI show activity as it happens. An optional enforcement mode can deny opens, executions and connections in the kernel.
+It traces process execution with arguments, outbound TCP connections, opens of sensitive files, credential changes, `ptrace`, kernel module loads and fileless execution, checks them against YAML detection rules or `KernelwatchPolicy` / `ClusterKernelwatchPolicy` Kubernetes CRDs, and writes events and alerts as newline-delimited JSON. Alerts can also go to a webhook. A built-in web dashboard and a terminal UI show activity as it happens. An optional enforcement mode can deny opens, executions and connections in the kernel.
 
 **[Read the documentation](https://kayd-06.github.io/kernelwatch/)**
 

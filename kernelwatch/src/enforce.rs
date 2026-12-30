@@ -268,6 +268,16 @@ impl Policy {
 
     /// Scoped entries that apply to the workload of `event`.
     pub fn cgroup_mask(&self, rules: &[&Rule], event: &Event) -> [u32; 4] {
+        self.cgroup_mask_with_labels(rules, event, None)
+    }
+
+    /// Scoped entries that apply to the workload of `event`, using pod labels for policy selectors.
+    pub fn cgroup_mask_with_labels(
+        &self,
+        rules: &[&Rule],
+        event: &Event,
+        pod_labels: Option<&BTreeMap<String, String>>,
+    ) -> [u32; 4] {
         let mut out = [0u32; 4];
         if self.containers_only && event.workload.scope == Scope::Host {
             return out;
@@ -284,7 +294,7 @@ impl Policy {
                 }
             }
             bits &= self.scoped[h];
-            if bits != 0 && r.applies_to(event) {
+            if bits != 0 && r.applies_to_with_labels(event, pod_labels) {
                 out[h] |= bits;
             }
         }
@@ -293,6 +303,15 @@ impl Policy {
 
     /// Userspace model of the kernel decision, used by replay and tests.
     pub fn decide(&self, rules: &[&Rule], event: &Event) -> Option<(&str, Outcome)> {
+        self.decide_with_labels(rules, event, None)
+    }
+
+    pub fn decide_with_labels(
+        &self,
+        rules: &[&Rule],
+        event: &Event,
+        pod_labels: Option<&BTreeMap<String, String>>,
+    ) -> Option<(&str, Outcome)> {
         if self.config.mode == 0 {
             return None;
         }
@@ -304,7 +323,7 @@ impl Policy {
         };
         let mut mask = self.config.everywhere[h];
         if self.has_scoped() {
-            mask |= self.cgroup_mask(rules, event)[h];
+            mask |= self.cgroup_mask_with_labels(rules, event, pod_labels)[h];
         }
         if mask == 0 {
             return None;

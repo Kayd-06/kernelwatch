@@ -5,6 +5,8 @@
 {{- $enf := .Values.enforcement | default dict -}}
 {{- $enforce := or $enf.enabled $enf.dryRun -}}
 {{- if and $enforce (not $detect) }}{{ fail "enforcement cannot be combined with agent.output=events" }}{{ end -}}
+{{- $policies := .Values.policies | default dict -}}
+{{- $watchPolicies := not (eq ($policies.enabled | toString) "false") -}}
 apiVersion: apps/v1
 kind: DaemonSet
 metadata:
@@ -54,6 +56,10 @@ spec:
             {{- end }}
             {{- if $detect }}
             - --rules=/etc/kernelwatch/rules.yaml
+            - --watch-policies={{ $watchPolicies }}
+            {{- if $watchPolicies }}
+            - --policy-lease-name={{ $policies.leaseName | default "kernelwatch-policy-status" }}
+            {{- end }}
             {{- end }}
             {{- if $enforce }}
             - {{ ternary "--enforce-dry-run" "--enforce" (eq ($enf.dryRun | toString) "true") }}
@@ -70,6 +76,14 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: spec.nodeName
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
             - name: RUST_LOG
               value: {{ .Values.agent.logLevel | quote }}
             {{- if $hook.enabled }}

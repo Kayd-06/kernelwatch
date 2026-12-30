@@ -39,6 +39,12 @@ rules:
   # A custom rule with the same id as a built-in rule replaces it.
   customRules: []
 
+# Watch KernelwatchPolicy and ClusterKernelwatchPolicy CRDs (kernelwatch.kayd.dev/v1alpha1).
+policies:
+  enabled: true
+  # Lease name in the release namespace used to elect the single status-writer pod.
+  leaseName: kernelwatch-policy-status
+
 webhook:
   enabled: false
   # json or slack.
