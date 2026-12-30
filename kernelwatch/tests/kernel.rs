@@ -1220,6 +1220,12 @@ async fn lsm_self_test_without_list() {
     }
 }
 
+/// `chmod` exists on x86_64 only; arm64 reaches the same path through `fchmodat`.
+#[cfg(target_arch = "x86_64")]
+const SYS_CHMOD: Option<libc::c_long> = Some(libc::SYS_chmod);
+#[cfg(not(target_arch = "x86_64"))]
+const SYS_CHMOD: Option<libc::c_long> = None;
+
 /// Raw chmod-family syscalls, so libc cannot pick a different one.
 fn raw_chmod(call: libc::c_long, path: &std::path::Path, mode: libc::mode_t) -> i64 {
     use std::os::unix::ffi::OsStrExt;
@@ -1227,6 +1233,7 @@ fn raw_chmod(call: libc::c_long, path: &std::path::Path, mode: libc::mode_t) -> 
     // SAFETY: `c` is a valid C string.
     unsafe {
         match call {
+            #[cfg(target_arch = "x86_64")]
             libc::SYS_chmod => libc::syscall(libc::SYS_chmod, c.as_ptr(), mode),
             libc::SYS_fchmodat => {
                 libc::syscall(libc::SYS_fchmodat, libc::AT_FDCWD, c.as_ptr(), mode)
@@ -1250,12 +1257,14 @@ async fn setuid_chmod_syscalls_are_captured() {
     let dir = std::env::temp_dir().join(format!("kw-chmod-{}", std::process::id()));
     fs::create_dir_all(&dir).unwrap();
     let me = std::process::id();
-    let cases: [(&str, libc::c_long, libc::mode_t); 4] = [
-        ("chmod", libc::SYS_chmod, 0o4755),
+    let mut cases: Vec<(&str, libc::c_long, libc::mode_t)> = vec![
         ("fchmod", libc::SYS_fchmod, 0o2755),
         ("fchmodat", libc::SYS_fchmodat, 0o6755),
         ("fchmodat2", libc::SYS_fchmodat2, 0o4644),
     ];
+    if let Some(call) = SYS_CHMOD {
+        cases.insert(0, ("chmod", call, 0o4755));
+    }
     for (name, call, mode) in cases {
         let path = dir.join(name);
         fs::write(&path, b"x").unwrap();
@@ -1285,17 +1294,19 @@ async fn setuid_chmod_syscalls_are_captured() {
     // Ordinary mode changes, and a failed setuid chmod, produce no chmod event.
     let plain = dir.join("plain");
     fs::write(&plain, b"x").unwrap();
-    for call in [
-        libc::SYS_chmod,
-        libc::SYS_fchmod,
-        libc::SYS_fchmodat,
-        libc::SYS_fchmodat2,
-    ] {
+    for call in
+        SYS_CHMOD
+            .into_iter()
+            .chain([libc::SYS_fchmod, libc::SYS_fchmodat, libc::SYS_fchmodat2])
+    {
         assert_eq!(raw_chmod(call, &plain, 0o644), 0);
         assert_eq!(raw_chmod(call, &plain, 0o755), 0);
     }
     let missing = dir.join("missing");
-    assert_eq!(raw_chmod(libc::SYS_chmod, &missing, 0o4755), -1);
+    assert_eq!(
+        raw_chmod(SYS_CHMOD.unwrap_or(libc::SYS_fchmodat), &missing, 0o4755),
+        -1
+    );
     // A marker event afterwards tells us the earlier calls were processed.
     let marker = dir.join("marker");
     fs::write(&marker, b"x").unwrap();
