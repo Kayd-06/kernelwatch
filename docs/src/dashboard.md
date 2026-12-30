@@ -32,6 +32,7 @@ The dashboard receives at most 100 events per second. Events that raise an alert
 ```sh
 kernelwatch tui                                   # connect to 127.0.0.1:9091
 kernelwatch tui --connect 127.0.0.1:19091
+kernelwatch tui --connect https://kernelwatch.example.com   # through a TLS reverse proxy
 kernelwatch tui --replay examples/replay/incident.ndjson
 kernelwatch tui --replay examples/replay/incident.ndjson --snapshot 120x32
 ```
@@ -58,5 +59,5 @@ Process names and paths are chosen by the processes being watched. The page inse
 
 - The rate charts cover `exec`, `open` and `connect`. The other types appear in the stream under the **other** filter and are counted together as `events.other` in `/api/stats`.
 - Each `history` entry in `/api/stats` is `[exec, open, connect, alerts]`.
-- The TUI connects over plain HTTP to a `host:port` address.
+- The TUI connects over plain HTTP to a `host:port` or `http://host[:port]` address. `--connect https://host[:port]` uses HTTPS, for example through a TLS reverse proxy, and checks the certificate against the system roots (or the roots in `SSL_CERT_FILE`/`SSL_CERT_DIR`). There is no option to skip certificate verification.
 - If the default port is taken, the agent logs a warning and runs without the dashboard.
