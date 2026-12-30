@@ -545,7 +545,7 @@ pub(crate) mod tests {
         assert_eq!(st["events"]["exec"], 2);
         assert_eq!(st["alerts"], 3);
         assert_eq!(st["dropped"], 3);
-        assert_eq!(st["rules_loaded"], 20);
+        assert_eq!(st["rules_loaded"], 22);
         assert_eq!(
             st["history"][59],
             serde_json::json!([0, 0, 1, 1, 0, 0, 0, 0, 0])

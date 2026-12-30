@@ -23,7 +23,7 @@ const BPF_F_NO_PREALLOC: u32 = 1;
 const TCP_CLOSE: i32 = 7;
 const TCP_SYN_SENT: i32 = 2;
 const IPPROTO_TCP: u16 = 6;
-#[cfg(kw_legacy_open)]
+#[cfg_attr(not(kw_legacy_open), allow(dead_code))]
 const AT_FDCWD: i32 = -100;
 
 #[map]
@@ -469,6 +469,192 @@ pub fn on_memfd_exit(ctx: TracePointContext) -> u32 {
             NAME_LEN as u32,
             call.a as *const _,
         );
+    }
+    entry.submit(0);
+    0
+}
+
+/// Arguments of a chmod-family call, kept until it returns.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ChmodCall {
+    filename: u64,
+    fd: i32,
+    mode: u32,
+    call: u32,
+}
+
+#[map]
+static CHMODS: LruHashMap<u64, ChmodCall> = LruHashMap::with_max_entries(4096, 0);
+
+#[inline(always)]
+fn chmod_enter(call: ChmodCall) {
+    if call.mode & (S_ISUID | S_ISGID) != 0 && !foreign() {
+        let _ = CHMODS.insert(&bpf_get_current_pid_tgid(), &call, 0);
+    }
+}
+
+/// Legacy `chmod`, which exists on x86_64 but not on arm64.
+#[cfg(kw_legacy_open)]
+#[tracepoint]
+#[cfg_attr(not(kw_legacy_open), allow(dead_code))]
+pub fn on_chmod(ctx: TracePointContext) -> u32 {
+    // SAFETY: fixed offsets of `syscalls:sys_enter_chmod`.
+    if let (Ok(filename), Ok(mode)) = (unsafe { ctx.read_at::<u64>(16) }, unsafe {
+        ctx.read_at::<u64>(24)
+    }) {
+        chmod_enter(ChmodCall {
+            filename,
+            fd: AT_FDCWD,
+            mode: mode as u32,
+            call: 0,
+        });
+    }
+    0
+}
+
+#[tracepoint]
+pub fn on_fchmod(ctx: TracePointContext) -> u32 {
+    // SAFETY: fixed offsets of `syscalls:sys_enter_fchmod`.
+    if let (Ok(fd), Ok(mode)) = (unsafe { ctx.read_at::<u64>(16) }, unsafe {
+        ctx.read_at::<u64>(24)
+    }) {
+        chmod_enter(ChmodCall {
+            filename: 0,
+            fd: fd as i32,
+            mode: mode as u32,
+            call: 1,
+        });
+    }
+    0
+}
+
+#[inline(always)]
+fn fchmodat_enter(ctx: &TracePointContext, call: u32) {
+    // SAFETY: fixed offsets of `syscalls:sys_enter_fchmodat` and `..._fchmodat2`.
+    if let (Ok(dfd), Ok(filename), Ok(mode)) = (
+        unsafe { ctx.read_at::<i64>(16) },
+        unsafe { ctx.read_at::<u64>(24) },
+        unsafe { ctx.read_at::<u64>(32) },
+    ) {
+        chmod_enter(ChmodCall {
+            filename,
+            fd: dfd as i32,
+            mode: mode as u32,
+            call,
+        });
+    }
+}
+
+#[tracepoint]
+pub fn on_fchmodat(ctx: TracePointContext) -> u32 {
+    fchmodat_enter(&ctx, 2);
+    0
+}
+
+/// `fchmodat2` exists from Linux 6.6; the loader skips it when absent.
+#[tracepoint]
+pub fn on_fchmodat2(ctx: TracePointContext) -> u32 {
+    fchmodat_enter(&ctx, 3);
+    0
+}
+
+/// Reports the call once it succeeded, when the path is resident.
+#[tracepoint]
+pub fn on_chmod_exit(ctx: TracePointContext) -> u32 {
+    let id = bpf_get_current_pid_tgid();
+    // SAFETY: the value is copied out before removal; `ret` is at offset 16.
+    let Some(call) = (unsafe { CHMODS.get(&id) }).copied() else {
+        return 0;
+    };
+    let _ = CHMODS.remove(&id);
+    let Ok(ret) = (unsafe { ctx.read_at::<i64>(16) }) else {
+        return 0;
+    };
+    if ret != 0 {
+        return 0;
+    }
+    let Some(mut entry) = EVENTS.reserve::<ChmodEvent>(0) else {
+        count_drop();
+        return 0;
+    };
+    let ev = entry.as_mut_ptr();
+    // SAFETY: `ev` is a live reservation.
+    unsafe {
+        fill_header(addr_of_mut!((*ev).header), KIND_CHMOD);
+        addr_of_mut!((*ev).mode).write(call.mode);
+        addr_of_mut!((*ev).call).write(call.call);
+        addr_of_mut!((*ev).fd).write(call.fd);
+        addr_of_mut!((*ev)._pad).write(0);
+        (*addr_of_mut!((*ev).filename))[0] = 0;
+        if call.filename != 0 {
+            bpf_probe_read_user_str(
+                addr_of_mut!((*ev).filename).cast(),
+                PATH_LEN as u32,
+                call.filename as *const _,
+            );
+        }
+    }
+    entry.submit(0);
+    0
+}
+
+/// Arguments of a `setns` call, kept until it returns.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SetnsCall {
+    fd: i32,
+    nstype: u32,
+}
+
+#[map]
+static SETNS: LruHashMap<u64, SetnsCall> = LruHashMap::with_max_entries(4096, 0);
+
+#[tracepoint]
+pub fn on_setns(ctx: TracePointContext) -> u32 {
+    if foreign() {
+        return 0;
+    }
+    // SAFETY: fixed offsets of `syscalls:sys_enter_setns`.
+    if let (Ok(fd), Ok(nstype)) = (unsafe { ctx.read_at::<u64>(16) }, unsafe {
+        ctx.read_at::<u64>(24)
+    }) {
+        let _ = SETNS.insert(
+            &bpf_get_current_pid_tgid(),
+            &SetnsCall {
+                fd: fd as i32,
+                nstype: nstype as u32,
+            },
+            0,
+        );
+    }
+    0
+}
+
+/// Reports the namespace type and whether the call succeeded.
+#[tracepoint]
+pub fn on_setns_exit(ctx: TracePointContext) -> u32 {
+    let id = bpf_get_current_pid_tgid();
+    // SAFETY: the value is copied out before removal; `ret` is at offset 16.
+    let Some(call) = (unsafe { SETNS.get(&id) }).copied() else {
+        return 0;
+    };
+    let _ = SETNS.remove(&id);
+    let Ok(ret) = (unsafe { ctx.read_at::<i64>(16) }) else {
+        return 0;
+    };
+    let Some(mut entry) = EVENTS.reserve::<SetnsEvent>(0) else {
+        count_drop();
+        return 0;
+    };
+    let ev = entry.as_mut_ptr();
+    // SAFETY: `ev` is a live reservation.
+    unsafe {
+        fill_header(addr_of_mut!((*ev).header), KIND_SETNS);
+        addr_of_mut!((*ev).fd).write(call.fd);
+        addr_of_mut!((*ev).nstype).write(call.nstype);
+        addr_of_mut!((*ev).ret).write(ret as i32);
+        addr_of_mut!((*ev)._pad).write(0);
     }
     entry.submit(0);
     0
