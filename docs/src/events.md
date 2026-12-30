@@ -32,7 +32,7 @@ Captured from a pod in a kind cluster, pretty-printed:
 | Field | Description |
 | --- | --- |
 | `time` | RFC 3339 UTC timestamp |
-| `type` | `exec`, `connect`, `open`, `cred`, `ptrace`, `module`, `memfd` or `setns` |
+| `type` | `exec`, `connect`, `open`, `cred`, `ptrace`, `module`, `memfd`, `chmod` or `setns` |
 | `filename` | `exec` and `open`: path, truncated at 255 bytes |
 | `args` | `exec`: up to 16 arguments within 1024 bytes, including `argv[0]`. Omitted when empty, as in older recordings |
 | `args_truncated` | `exec`: `true` when arguments were cut off. Omitted otherwise |
@@ -43,6 +43,7 @@ Captured from a pod in a kind cluster, pretty-printed:
 | `request`, `target_pid`, `target_comm`, `success` | `ptrace`: `attach` or `seize` and the target. `target_comm` is omitted if the target is gone |
 | `module`, `taints`, `success` | `module`: module name (empty on failure) and taint flags |
 | `name`, `flags`, `fd` | `memfd`: requested name and flags, and the new fd or a negative errno |
+| `syscall`, `filename`, `fd`, `mode`, `setuid`, `setgid` | `chmod`: the call (`chmod`, `fchmod`, `fchmodat` or `fchmodat2`), the path (empty for `fchmod`), the fd (`fchmod`) or directory fd, the requested mode in octal, and which of the setuid and setgid bits it sets |
 | `fd`, `flags`, `namespaces`, `success`, `errno` | `setns`: the namespace fd, the requested namespace type flags, their names (`any` when flags is 0), whether the call succeeded, and the negative errno of a failed call |
 | `process.pid`, `tid`, `ppid` | Process, thread and parent ids in the agent's PID namespace |
 | `process.uid`, `gid` | Real user and group ids |
@@ -62,6 +63,7 @@ These examples come from [probes.ndjson](https://github.com/Kayd-06/kernelwatch/
 {"type":"ptrace","request":"attach","target_pid":4242,"target_comm":"frontend","success":true}
 {"type":"module","module":"diamorphine","taints":4096,"success":true}
 {"type":"memfd","name":"stage2","flags":1,"fd":3}
+{"type":"chmod","syscall":"fchmodat","filename":"/tmp/.sh","fd":-100,"mode":"04755","setuid":true,"setgid":false}
 {"type":"setns","fd":5,"flags":1073741824,"namespaces":["net"],"success":true}
 ```
 
@@ -90,6 +92,12 @@ Unless `--watch-path` is given, `open` events are captured for these prefixes pl
 ## Enforced events
 
 Events attached to an [enforced alert](enforcement.md#alerts) come from the LSM hooks. `filename` is the resolved path, `dfd` is `-100`, and `exec` events carry no arguments.
+
+## chmod events
+
+A `chmod` event is emitted when `chmod` (x86_64 only; arm64 has no such syscall), `fchmod`, `fchmodat` or `fchmodat2` (Linux 6.6 and later) succeeds and the requested mode has `S_ISUID` or `S_ISGID` set. Ordinary permission changes, and calls that fail, produce no event. The event reports the requested mode, so a call that sets a bit that was already set is reported too.
+
+`fchmod` names its target by file descriptor, which the probe does not resolve to a path, so its `filename` is empty and `fd` is the file descriptor. Paths are recorded as the caller passed them and are not resolved against the directory fd.
 
 ## setns events
 

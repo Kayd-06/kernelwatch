@@ -29,8 +29,8 @@ use tokio::net::TcpListener;
 const BUCKETS_US: [u64; 11] = [
     10, 25, 50, 100, 250, 500, 1_000, 5_000, 10_000, 50_000, 250_000,
 ];
-const TYPES: [&str; 8] = [
-    "exec", "open", "connect", "cred", "ptrace", "module", "memfd", "setns",
+const TYPES: [&str; 9] = [
+    "exec", "open", "connect", "cred", "ptrace", "module", "memfd", "chmod", "setns",
 ];
 
 const ENFORCEMENT_STATES: [&str; 4] = ["off", "enforce", "dry_run", "unavailable"];
@@ -399,7 +399,7 @@ mod tests {
             "kernelwatch_events_dropped_total 5",
             "kernelwatch_alerts_total{rule_id=\"shell-in-container\",severity=\"medium\"} 1",
             "kernelwatch_alerts_total{rule_id=\"read-shadow\",severity=\"high\"} 0",
-            "kernelwatch_rules_loaded 21",
+            "kernelwatch_rules_loaded 22",
             "kernelwatch_pods_tracked 0",
             "kernelwatch_enforcement_state{state=\"off\"} 1",
             "kernelwatch_enforcement_decisions_total{action=\"block\"} 0",

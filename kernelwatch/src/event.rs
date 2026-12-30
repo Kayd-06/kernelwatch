@@ -100,6 +100,19 @@ pub enum EventBody {
         /// The new descriptor, or a negative errno.
         fd: i32,
     },
+    /// A successful chmod-family call that set the setuid or setgid bit.
+    Chmod {
+        /// `chmod`, `fchmod`, `fchmodat` or `fchmodat2`.
+        syscall: String,
+        /// The path argument. Empty for `fchmod`.
+        filename: String,
+        /// The fd for `fchmod`, otherwise the directory fd.
+        fd: i32,
+        /// The requested mode in octal, e.g. `04755`.
+        mode: String,
+        setuid: bool,
+        setgid: bool,
+    },
     /// A `setns` call.
     Setns {
         /// The namespace fd.
@@ -223,6 +236,19 @@ impl EventBody {
                 (false, false) => format!("load of {module} failed"),
             },
             Self::Memfd { name, fd, .. } => format!("{name} fd {fd}"),
+            Self::Chmod {
+                syscall,
+                filename,
+                fd,
+                mode,
+                ..
+            } => {
+                if filename.is_empty() {
+                    format!("{syscall} fd {fd} mode {mode}")
+                } else {
+                    format!("{syscall} {filename} mode {mode}")
+                }
+            }
             Self::Setns {
                 fd,
                 namespaces,
@@ -303,6 +329,7 @@ unsafe impl Wire for PtraceEvent {}
 unsafe impl Wire for ModuleEvent {}
 unsafe impl Wire for MemfdEvent {}
 unsafe impl Wire for EnforceEvent {}
+unsafe impl Wire for ChmodEvent {}
 unsafe impl Wire for SetnsEvent {}
 
 fn read<T: Wire>(bytes: &[u8]) -> T {
@@ -506,6 +533,24 @@ impl RawEvent {
                     },
                 )
             }
+            KIND_CHMOD => {
+                let e: ChmodEvent = read(bytes);
+                Self::from_header(
+                    &e.header,
+                    EventBody::Chmod {
+                        syscall: CHMOD_CALLS
+                            .get(e.call as usize)
+                            .copied()
+                            .unwrap_or("unknown")
+                            .into(),
+                        filename: cstr(&e.filename),
+                        fd: e.fd,
+                        mode: format!("{:05o}", e.mode),
+                        setuid: e.mode & S_ISUID != 0,
+                        setgid: e.mode & S_ISGID != 0,
+                    },
+                )
+            }
             KIND_SETNS => {
                 let e: SetnsEvent = read(bytes);
                 Self::from_header(
@@ -671,6 +716,20 @@ impl RawEvent {
                 flags: *flags,
                 fd: *fd,
                 name: fixed(name),
+            }),
+            EventBody::Chmod {
+                syscall,
+                filename,
+                fd,
+                mode,
+                ..
+            } => write(&ChmodEvent {
+                header: header(KIND_CHMOD),
+                mode: u32::from_str_radix(mode, 8).unwrap_or(0),
+                call: CHMOD_CALLS.iter().position(|c| c == syscall).unwrap_or(0) as u32,
+                fd: *fd,
+                _pad: 0,
+                filename: fixed(filename),
             }),
             EventBody::Setns {
                 fd,

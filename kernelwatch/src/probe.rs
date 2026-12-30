@@ -34,11 +34,12 @@ struct Probe {
 impl Probe {
     /// `open` does not exist on architectures such as arm64.
     fn enabled(&self) -> bool {
-        if self.program.starts_with("on_module") {
-            // Absent on kernels built without module support.
+        if self.program.starts_with("on_module") || self.program == "on_fchmodat2" {
+            // Absent on kernels built without module support, and `fchmodat2`
+            // exists from Linux 6.6.
             return read_tracefs(self, "id").is_ok();
         }
-        self.program != "on_open" || cfg!(target_arch = "x86_64")
+        !matches!(self.program, "on_open" | "on_chmod") || cfg!(target_arch = "x86_64")
     }
 }
 
@@ -57,7 +58,7 @@ const fn sys(
     }
 }
 
-const PROBES: [Probe; 29] = [
+const PROBES: [Probe; 33] = [
     Probe {
         program: "on_exec",
         category: "sched",
@@ -126,8 +127,32 @@ const PROBES: [Probe; 29] = [
     },
     sys("on_module_exit", "sys_exit_init_module", RET),
     sys("on_module_exit", "sys_exit_finit_module", RET),
+    sys(
+        "on_chmod",
+        "sys_enter_chmod",
+        &[("filename", 16), ("mode", 24)],
+    ),
+    sys("on_fchmod", "sys_enter_fchmod", &[("fd", 16), ("mode", 24)]),
+    sys(
+        "on_fchmodat",
+        "sys_enter_fchmodat",
+        &[("dfd", 16), ("filename", 24), ("mode", 32)],
+    ),
+    sys(
+        "on_fchmodat2",
+        "sys_enter_fchmodat2",
+        &[("dfd", 16), ("filename", 24), ("mode", 32)],
+    ),
     sys("on_setns", "sys_enter_setns", &[("fd", 16), ("flags", 24)]),
     sys("on_setns_exit", "sys_exit_setns", RET),
+];
+
+/// Exit tracepoints that finish a chmod-family call.
+const CHMOD_EXITS: [&str; 4] = [
+    "sys_exit_chmod",
+    "sys_exit_fchmod",
+    "sys_exit_fchmodat",
+    "sys_exit_fchmodat2",
 ];
 
 /// Checks a tracefs `format` file against the offsets the probes assume.
@@ -399,6 +424,27 @@ impl Probes {
         if cfg!(target_arch = "x86_64") {
             exit.attach("syscalls", "sys_exit_open")
                 .context("attach syscalls:sys_exit_open")?;
+        }
+
+        let chmod_exit: &mut TracePoint = ebpf
+            .program_mut("on_chmod_exit")
+            .context("missing program on_chmod_exit")?
+            .try_into()?;
+        chmod_exit.load().context("load on_chmod_exit")?;
+        for name in CHMOD_EXITS {
+            if (name == "sys_exit_chmod" && !cfg!(target_arch = "x86_64"))
+                || (name == "sys_exit_fchmodat2"
+                    && !Path::new("/sys/kernel/tracing/events/syscalls/sys_exit_fchmodat2")
+                        .exists()
+                    && !Path::new("/sys/kernel/debug/tracing/events/syscalls/sys_exit_fchmodat2")
+                        .exists())
+            {
+                continue;
+            }
+            chmod_exit
+                .attach("syscalls", name)
+                .with_context(|| format!("attach syscalls:{name}"))?;
+            tracing::info!(probe = %format!("syscalls:{name}"), "attached");
         }
 
         let cpu_coverage = cover_all_cpus()?;
