@@ -19,6 +19,9 @@ pub const KIND_CRED: u32 = 4;
 pub const KIND_PTRACE: u32 = 5;
 pub const KIND_MODULE: u32 = 6;
 pub const KIND_MEMFD: u32 = 7;
+/// A successful chmod-family call that set `S_ISUID` or `S_ISGID`.
+/// Numbered after `KIND_ENFORCE` (8).
+pub const KIND_CHMOD: u32 = 9;
 
 /// Most command-line bytes captured per exec, including separators.
 pub const ARGS_LEN: usize = 1024;
@@ -181,6 +184,28 @@ pub struct MemfdEvent {
     pub name: [u8; NAME_LEN],
 }
 
+/// Which call changed the mode, in `ChmodEvent::call`.
+pub const CHMOD_CALLS: [&str; 4] = ["chmod", "fchmod", "fchmodat", "fchmodat2"];
+
+pub const S_ISUID: u32 = 0o4000;
+pub const S_ISGID: u32 = 0o2000;
+
+/// A chmod-family call that set the setuid or setgid bit. Size: 328 bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChmodEvent {
+    pub header: EventHeader,
+    /// The requested mode.
+    pub mode: u32,
+    /// Index into `CHMOD_CALLS`.
+    pub call: u32,
+    /// The fd for `fchmod`, the directory fd for `fchmodat*`, or `AT_FDCWD`.
+    pub fd: i32,
+    pub _pad: u32,
+    /// The path argument; empty for `fchmod`.
+    pub filename: [u8; PATH_LEN],
+}
+
 /// An outbound TCP connection attempt. Size: 80 bytes.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,6 +238,7 @@ const _: () = assert!(size_of::<EventHeader>() == 56);
 const _: () = assert!(size_of::<ExecEvent>() == 1416);
 const _: () = assert!(size_of::<ConnectEvent>() == 80);
 const _: () = assert!(size_of::<OpenEvent>() == 320);
+const _: () = assert!(size_of::<ChmodEvent>() == 328);
 
 /// Byte length of the event of the given kind.
 pub const fn event_size(kind: u32) -> Option<usize> {
@@ -224,6 +250,7 @@ pub const fn event_size(kind: u32) -> Option<usize> {
         KIND_PTRACE => Some(size_of::<PtraceEvent>()),
         KIND_MODULE => Some(size_of::<ModuleEvent>()),
         KIND_MEMFD => Some(size_of::<MemfdEvent>()),
+        KIND_CHMOD => Some(size_of::<ChmodEvent>()),
         KIND_ENFORCE => Some(size_of::<EnforceEvent>()),
         _ => None,
     }

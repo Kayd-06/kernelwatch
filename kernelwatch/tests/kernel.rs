@@ -1219,3 +1219,111 @@ async fn lsm_self_test_without_list() {
         None => println!("SKIPPED: no LSM list to compare with"),
     }
 }
+
+/// Raw chmod-family syscalls, so libc cannot pick a different one.
+fn raw_chmod(call: libc::c_long, path: &std::path::Path, mode: libc::mode_t) -> i64 {
+    use std::os::unix::ffi::OsStrExt;
+    let c = CString::new(path.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c` is a valid C string.
+    unsafe {
+        match call {
+            libc::SYS_chmod => libc::syscall(libc::SYS_chmod, c.as_ptr(), mode),
+            libc::SYS_fchmodat => {
+                libc::syscall(libc::SYS_fchmodat, libc::AT_FDCWD, c.as_ptr(), mode)
+            }
+            libc::SYS_fchmodat2 => {
+                libc::syscall(libc::SYS_fchmodat2, libc::AT_FDCWD, c.as_ptr(), mode, 0)
+            }
+            _ => {
+                let f = fs::File::open(path).unwrap();
+                use std::os::fd::AsRawFd;
+                libc::syscall(libc::SYS_fchmod, f.as_raw_fd(), mode)
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs root; run with cargo xtask test-ebpf"]
+async fn setuid_chmod_syscalls_are_captured() {
+    let mut probes = attach();
+    let dir = std::env::temp_dir().join(format!("kw-chmod-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let me = std::process::id();
+    let cases: [(&str, libc::c_long, libc::mode_t); 4] = [
+        ("chmod", libc::SYS_chmod, 0o4755),
+        ("fchmod", libc::SYS_fchmod, 0o2755),
+        ("fchmodat", libc::SYS_fchmodat, 0o6755),
+        ("fchmodat2", libc::SYS_fchmodat2, 0o4644),
+    ];
+    for (name, call, mode) in cases {
+        let path = dir.join(name);
+        fs::write(&path, b"x").unwrap();
+        assert_eq!(raw_chmod(call, &path, mode), 0, "{name}");
+        let want_path = path.to_str().unwrap().to_owned();
+        let e = wait_for(&mut probes, |e| {
+            e.pid == me
+                && matches!(&e.body, EventBody::Chmod { syscall, filename, .. }
+                    if syscall == name && (name == "fchmod" || *filename == want_path))
+        })
+        .await;
+        match &e.body {
+            EventBody::Chmod {
+                mode: m,
+                setuid,
+                setgid,
+                ..
+            } => {
+                assert_eq!(*m, format!("{mode:05o}"), "{name}");
+                assert_eq!(*setuid, mode & 0o4000 != 0, "{name}");
+                assert_eq!(*setgid, mode & 0o2000 != 0, "{name}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    // Ordinary mode changes, and a failed setuid chmod, produce no chmod event.
+    let plain = dir.join("plain");
+    fs::write(&plain, b"x").unwrap();
+    for call in [
+        libc::SYS_chmod,
+        libc::SYS_fchmod,
+        libc::SYS_fchmodat,
+        libc::SYS_fchmodat2,
+    ] {
+        assert_eq!(raw_chmod(call, &plain, 0o644), 0);
+        assert_eq!(raw_chmod(call, &plain, 0o755), 0);
+    }
+    let missing = dir.join("missing");
+    assert_eq!(raw_chmod(libc::SYS_chmod, &missing, 0o4755), -1);
+    // A marker event afterwards tells us the earlier calls were processed.
+    let marker = dir.join("marker");
+    fs::write(&marker, b"x").unwrap();
+    assert_eq!(raw_chmod(libc::SYS_fchmodat, &marker, 0o4755), 0);
+    let marker_path = marker.to_str().unwrap().to_owned();
+    let seen = collect_until(&mut probes, |s| {
+        s.iter().any(|e| {
+            e.pid == me
+                && matches!(&e.body, EventBody::Chmod { filename, .. } if *filename == marker_path)
+        })
+    })
+    .await;
+    let plain_path = plain.to_str().unwrap().to_owned();
+    let missing_path = missing.to_str().unwrap().to_owned();
+    let unexpected: Vec<_> = seen
+        .iter()
+        .filter(|e| {
+            e.pid == me
+                && matches!(&e.body, EventBody::Chmod { filename, syscall, .. }
+                    if *filename == plain_path
+                        || *filename == missing_path
+                        // `fchmod` carries no path.
+                        || (syscall == "fchmod" && filename.is_empty()))
+        })
+        .collect();
+    assert!(
+        unexpected.is_empty(),
+        "unexpected chmod events: {unexpected:?}"
+    );
+    fs::remove_dir_all(&dir).unwrap();
+}

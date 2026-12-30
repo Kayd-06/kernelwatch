@@ -24,3 +24,4 @@
 {"record":"event","ktime_ns":1600000000,"cgroup_id":3000,"pid":7016,"tid":7016,"ppid":6000,"uid":0,"gid":1000,"comm":"insmod","type":"module","module":"diamorphine","taints":4096,"success":true}
 {"record":"event","ktime_ns":1700000000,"cgroup_id":3000,"pid":7017,"tid":7017,"ppid":6000,"uid":1000,"gid":1000,"comm":"3","type":"exec","filename":"/proc/self/fd/3","args":["kworker/0:1"],"unlinked_exe":"memfd:stage2"}
 {"record":"event","ktime_ns":1800000000,"cgroup_id":3000,"pid":7018,"tid":7018,"ppid":6000,"uid":1000,"gid":1000,"comm":"chmod","type":"exec","filename":"/usr/bin/chmod","args":["chmod","u+s","/bin/bash"]}
+{"record":"event","ktime_ns":1900000000,"cgroup_id":3000,"pid":7019,"tid":7019,"ppid":6000,"uid":1000,"gid":1000,"comm":"backdoor","type":"chmod","syscall":"fchmodat","filename":"/tmp/.sh","fd":-100,"mode":"04755","setuid":true,"setgid":false}
