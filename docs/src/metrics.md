@@ -4,7 +4,7 @@ In live mode the agent serves `/metrics` and `/healthz` on `--metrics-addr` (def
 
 | Metric | Type | Labels |
 | --- | --- | --- |
-| `kernelwatch_events_total` | counter | `type` (`exec`, `open`, `connect`, `cred`, `ptrace`, `module`, `memfd`) |
+| `kernelwatch_events_total` | counter | `type` (`exec`, `open`, `connect`, `cred`, `ptrace`, `module`, `memfd`, `chmod`) |
 | `kernelwatch_events_dropped_total` | counter | |
 | `kernelwatch_alerts_total` | counter | `rule_id`, `severity` |
 | `kernelwatch_webhook_deliveries_total` | counter | `result` (`success`, `failure`) |

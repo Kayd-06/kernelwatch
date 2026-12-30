@@ -1,6 +1,6 @@
 # Default rules
 
-The built-in set has 20 rules, defined in [default.yaml](https://github.com/Kayd-06/kernelwatch/blob/main/kernelwatch/rules/default.yaml). In the Helm chart, turn rules off with `rules.disabledRules` and add or replace them with `rules.customRules`.
+The built-in set has 21 rules, defined in [default.yaml](https://github.com/Kayd-06/kernelwatch/blob/main/kernelwatch/rules/default.yaml). In the Helm chart, turn rules off with `rules.disabledRules` and add or replace them with `rules.customRules`.
 
 | Rule | Severity | Type | Description | ATT&CK |
 | --- | --- | --- | --- | --- |
@@ -24,6 +24,7 @@ The built-in set has 20 rules, defined in [default.yaml](https://github.com/Kayd
 | `kernel-module-load` | high | module | Kernel module load from a container or from an unexpected host process | [T1547.006](https://attack.mitre.org/techniques/T1547/006/), [T1014](https://attack.mitre.org/techniques/T1014/) |
 | `fileless-exec` | critical | exec | Program executed from an anonymous memory file or a deleted file | [T1620](https://attack.mitre.org/techniques/T1620/), [T1027.011](https://attack.mitre.org/techniques/T1027/011/) |
 | `chmod-setuid` | high | exec | chmod used to set the setuid or setgid bit inside a container | [T1548.001](https://attack.mitre.org/techniques/T1548/001/) |
+| `setuid-bit-set` | high | chmod | setuid or setgid bit set through a chmod-family syscall inside a container | [T1548.001](https://attack.mitre.org/techniques/T1548/001/) |
 
 [`examples/replay/probes.ndjson`](https://github.com/Kayd-06/kernelwatch/blob/main/examples/replay/probes.ndjson) exercises the newer rules.
 

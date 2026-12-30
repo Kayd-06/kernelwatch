@@ -1,4 +1,4 @@
- kernelwatch  replay node-a  rules 20  pods 0  dropped 3  connected
+ kernelwatch  replay node-a  rules 21  pods 0  dropped 3  connected
  Alerts 3 ────────────────────────────────────────────────────────   Events/s ────────────────────────────────
 ▌HIGH     crypto-mining-port  00:00:00                              exec                                  ██
           curl 203.0.113.9:3333 in shop/web-7d9f                    2                                     ██

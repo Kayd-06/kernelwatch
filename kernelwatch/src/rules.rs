@@ -73,10 +73,11 @@ pub enum EventType {
     Ptrace,
     Module,
     Memfd,
+    Chmod,
 }
 
 impl EventType {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Exec,
         Self::Open,
         Self::Connect,
@@ -84,6 +85,7 @@ impl EventType {
         Self::Ptrace,
         Self::Module,
         Self::Memfd,
+        Self::Chmod,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -95,6 +97,7 @@ impl EventType {
             Self::Ptrace => "ptrace",
             Self::Module => "module",
             Self::Memfd => "memfd",
+            Self::Chmod => "chmod",
         }
     }
 
@@ -107,6 +110,7 @@ impl EventType {
             EventBody::Ptrace { .. } => Self::Ptrace,
             EventBody::Module { .. } => Self::Module,
             EventBody::Memfd { .. } => Self::Memfd,
+            EventBody::Chmod { .. } => Self::Chmod,
         }
     }
 }
@@ -183,6 +187,9 @@ enum Field {
     Success,
     Module,
     Name,
+    Mode,
+    Setuid,
+    Setgid,
 }
 
 #[derive(PartialEq, Eq)]
@@ -201,6 +208,21 @@ enum Val<'a> {
     Int(u32),
     Ip(IpAddr),
 }
+
+const SYSCALLS: [&str; 12] = [
+    "execve",
+    "setuid",
+    "setgid",
+    "setreuid",
+    "setregid",
+    "setresuid",
+    "setresgid",
+    "capset",
+    "chmod",
+    "fchmod",
+    "fchmodat",
+    "fchmodat2",
+];
 
 const FIELDS: &[(&str, Field)] = &[
     ("comm", Field::Comm),
@@ -236,6 +258,9 @@ const FIELDS: &[(&str, Field)] = &[
     ("success", Field::Success),
     ("module", Field::Module),
     ("name", Field::Name),
+    ("mode", Field::Mode),
+    ("setuid", Field::Setuid),
+    ("setgid", Field::Setgid),
 ];
 
 impl Field {
@@ -271,6 +296,7 @@ impl Field {
             Self::ToRoot => Ty::Bool,
             Self::CapsGained => Ty::Bool,
             Self::TargetPid => Ty::Int(u32::MAX),
+            Self::Setuid | Self::Setgid => Ty::Bool,
             Self::Success => Ty::Bool,
             _ => Ty::Str,
         }
@@ -278,12 +304,12 @@ impl Field {
 
     fn applies(self, t: EventType) -> bool {
         match self {
-            Self::Filename => matches!(t, EventType::Exec | EventType::Open),
+            Self::Filename => matches!(t, EventType::Exec | EventType::Open | EventType::Chmod),
             Self::Args => t == EventType::Exec,
             Self::Cmdline => t == EventType::Exec,
             Self::ArgsTruncated => t == EventType::Exec,
             Self::UnlinkedExe => t == EventType::Exec,
-            Self::Syscall => t == EventType::Cred,
+            Self::Syscall => matches!(t, EventType::Cred | EventType::Chmod),
             Self::OldUid => t == EventType::Cred,
             Self::NewUid => t == EventType::Cred,
             Self::OldEuid => t == EventType::Cred,
@@ -300,6 +326,7 @@ impl Field {
             Self::Success => matches!(t, EventType::Ptrace | EventType::Module),
             Self::Module => t == EventType::Module,
             Self::Name => t == EventType::Memfd,
+            Self::Mode | Self::Setuid | Self::Setgid => t == EventType::Chmod,
             Self::Access => t == EventType::Open,
             Self::DstIp | Self::DstPort => t == EventType::Connect,
             _ => true,
@@ -311,7 +338,8 @@ impl Field {
             Self::Scope => Some(&["host", "container", "pod"]),
             Self::Access => Some(&["read", "write"]),
             Self::Request => Some(&["attach", "seize"]),
-            Self::Syscall => Some(&kernelwatch_common::CRED_CALLS),
+            // Both credential syscalls and chmod-family calls use this field.
+            Self::Syscall => Some(&SYSCALLS),
             _ => None,
         }
     }
@@ -332,9 +360,9 @@ impl Field {
                 Scope::Pod => "pod",
             })),
             Self::Filename => match b {
-                EventBody::Exec { filename, .. } | EventBody::Open { filename, .. } => {
-                    Val::Str((filename).into())
-                }
+                EventBody::Exec { filename, .. }
+                | EventBody::Open { filename, .. }
+                | EventBody::Chmod { filename, .. } => Val::Str((filename).into()),
                 _ => return None,
             },
             Self::Access => match b {
@@ -371,7 +399,9 @@ impl Field {
                 _ => return None,
             },
             Self::Syscall => match b {
-                EventBody::Cred { syscall, .. } => Val::Str(syscall.into()),
+                EventBody::Cred { syscall, .. } | EventBody::Chmod { syscall, .. } => {
+                    Val::Str(syscall.into())
+                }
                 _ => return None,
             },
             Self::OldUid => match b {
@@ -440,6 +470,18 @@ impl Field {
             },
             Self::Name => match b {
                 EventBody::Memfd { name, .. } => Val::Str(name.into()),
+                _ => return None,
+            },
+            Self::Mode => match b {
+                EventBody::Chmod { mode, .. } => Val::Str(mode.into()),
+                _ => return None,
+            },
+            Self::Setuid => match b {
+                EventBody::Chmod { setuid, .. } => Val::Bool(*setuid),
+                _ => return None,
+            },
+            Self::Setgid => match b {
+                EventBody::Chmod { setgid, .. } => Val::Bool(*setgid),
                 _ => return None,
             },
             Self::DstPort => match b {
@@ -1335,7 +1377,7 @@ pub(crate) mod tests {
     #[test]
     fn builtin_rules_compile_and_are_bounded() {
         let rs = RuleSet::builtin();
-        assert_eq!(rs.rules.len(), 20);
+        assert_eq!(rs.rules.len(), 21);
         let (prefixes, unbounded) = rs.watch_prefixes();
         assert!(unbounded.is_empty(), "{unbounded:?}");
         assert!(prefixes.iter().any(|p| p == "/etc/"));
