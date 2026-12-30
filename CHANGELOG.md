@@ -4,6 +4,8 @@ All notable changes to kernelwatch are recorded here. The format follows [Keep a
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-31
+
 ### Added
 
 - `KernelwatchPolicy` (namespaced, short name `kwp`) and `ClusterKernelwatchPolicy` (cluster-scoped, short name `ckwp`) CRDs in `kernelwatch.kayd.dev/v1alpha1` with OpenAPI and CEL validation, namespace and pod label selector scoping, live watch/merge into the agent, Lease-elected status reporting (`Ready`/`Invalid`, `observedGeneration`, `ruleCount`, `enforcedRuleCount`), and Helm chart integration (`policies.enabled`).
@@ -60,6 +62,7 @@ All notable changes to kernelwatch are recorded here. The format follows [Keep a
 
 - `shell-outbound-connection` is now medium severity. `reverse-shell` covers known command-line patterns (#6).
 
-[Unreleased]: https://github.com/Kayd-06/kernelwatch/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Kayd-06/kernelwatch/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Kayd-06/kernelwatch/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Kayd-06/kernelwatch/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Kayd-06/kernelwatch/releases/tag/v0.1.0
