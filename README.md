@@ -505,19 +505,19 @@ Process names and paths are chosen by the processes being watched. The page inse
 
 ## Performance
 
-Measured on an 8 vCPU KVM guest running Linux 6.12, before argument capture was added. Values are medians of five runs, with the range in parentheses.
+Measured on an 8 vCPU machine running Linux 6.12, at commit `952d0a5`. Values are medians of five runs, with the range in parentheses.
 
 | Measurement | Result |
 | --- | --- |
-| Agent CPU, 1,000 opens/s | 1.3% of one core (1.1–1.3) |
-| Agent CPU, 10,000 opens/s | 5.6% (5.1–6.2) |
-| Agent CPU, 50,000 opens/s | 20.8% (19.2–23.1) |
-| Agent memory (RSS) | about 19 MiB |
+| Agent CPU, 1,000 opens/s | 1.1% of one core (1.0–1.2) |
+| Agent CPU, 10,000 opens/s | 5.9% (4.8–6.2) |
+| Agent CPU, 50,000 opens/s | 20.9% (19.1–21.1) |
+| Agent memory (RSS) | about 25 MiB |
 | Events dropped, up to 50,000/s | 0 |
-| Added latency, unwatched `openat` | 0.27 µs (-0.02–0.32) |
-| Added latency, watched `openat` | 1.00 µs (0.40–1.18) |
+| Added latency, unwatched `openat` | 0.24 µs (0.06–0.50) |
+| Added latency, watched `openat` | 0.89 µs (0.56–1.07) |
 
-In a later side-by-side run, argument capture and the newer probes moved CPU at 2,000 execs/s from 3.2% to 3.5% and memory from about 19 to 22 MiB.
+In a side-by-side run against v0.2.0, CPU did not measurably change, and memory grew by about 1.3 to 1.9 MiB.
 
 [docs/src/benchmarks.md](docs/src/benchmarks.md) has the method, all results and the caveats.
 
