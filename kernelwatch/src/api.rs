@@ -85,9 +85,17 @@ pub struct Counts {
     pub exec: u64,
     pub open: u64,
     pub connect: u64,
-    /// cred, ptrace, module and memfd events together.
+    /// cred, ptrace, module and memfd events together, plus any later type.
     #[serde(default)]
     pub other: u64,
+    #[serde(default)]
+    pub cred: u64,
+    #[serde(default)]
+    pub ptrace: u64,
+    #[serde(default)]
+    pub module: u64,
+    #[serde(default)]
+    pub memfd: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -117,8 +125,10 @@ pub struct Stats {
     pub sampled_out: u64,
     pub rules_loaded: u64,
     pub pods_tracked: u64,
-    /// Per-second [exec, open, connect, alerts], oldest first.
-    pub history: Vec<[u32; 4]>,
+    /// Per-second counts, oldest first. The first four values are
+    /// [exec, open, connect, alerts]; the next five are
+    /// [other, cred, ptrace, module, memfd].
+    pub history: Vec<[u32; 9]>,
     pub rules: Vec<RuleStat>,
 }
 
@@ -143,7 +153,7 @@ impl State {
         }
         let gap = (second - self.second).min(HISTORY as u64) as usize;
         self.stats.history.drain(..gap);
-        self.stats.history.extend(std::iter::repeat_n([0; 4], gap));
+        self.stats.history.extend(std::iter::repeat_n([0; 9], gap));
         self.second = second;
         self.in_second = 0;
     }
@@ -198,7 +208,7 @@ impl Hub {
                     mode: if replay { "replay" } else { "live" }.into(),
                     node,
                     version: env!("CARGO_PKG_VERSION").into(),
-                    history: vec![[0; 4]; HISTORY],
+                    history: vec![[0; 9]; HISTORY],
                     ..Stats::default()
                 },
                 hits: BTreeMap::new(),
@@ -252,11 +262,25 @@ impl Hub {
             0 => s.stats.events.exec += 1,
             1 => s.stats.events.open += 1,
             2 => s.stats.events.connect += 1,
-            _ => s.stats.events.other += 1,
+            3 => s.stats.events.cred += 1,
+            4 => s.stats.events.ptrace += 1,
+            5 => s.stats.events.module += 1,
+            6 => s.stats.events.memfd += 1,
+            _ => {}
+        }
+        if i >= 3 {
+            s.stats.events.other += 1;
         }
         let bucket = &mut s.stats.history[HISTORY - 1];
         if i < 3 {
             bucket[i] += 1;
+        } else {
+            bucket[4] += 1;
+            // cred, ptrace, module and memfd sit at 5..9; later types only
+            // count towards `other`.
+            if (3..=6).contains(&i) {
+                bucket[i + 2] += 1;
+            }
         }
         bucket[3] += alerts.len() as u32;
 
@@ -521,8 +545,11 @@ pub(crate) mod tests {
         assert_eq!(st["events"]["exec"], 2);
         assert_eq!(st["alerts"], 3);
         assert_eq!(st["dropped"], 3);
-        assert_eq!(st["rules_loaded"], 20);
-        assert_eq!(st["history"][59], serde_json::json!([0, 0, 1, 1]));
+        assert_eq!(st["rules_loaded"], 22);
+        assert_eq!(
+            st["history"][59],
+            serde_json::json!([0, 0, 1, 1, 0, 0, 0, 0, 0])
+        );
         let rule = st["rules"]
             .as_array()
             .unwrap()
@@ -625,5 +652,50 @@ pub(crate) mod tests {
                 assert!(!src.contains(sink), "asset uses {sink}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn stats_split_other_events_by_type() {
+        let hub = Hub::new(Arc::new(Metrics::default()), "node-a".into(), true);
+        let bodies = [
+            EventBody::Memfd {
+                name: "stage2".into(),
+                flags: 1,
+                fd: 3,
+            },
+            EventBody::Memfd {
+                name: "stage3".into(),
+                flags: 1,
+                fd: 4,
+            },
+            EventBody::Module {
+                module: "diamorphine".into(),
+                taints: 0,
+                success: true,
+            },
+            EventBody::Ptrace {
+                request: "attach".into(),
+                target_pid: 7,
+                target_comm: None,
+                success: true,
+            },
+            EventBody::exec("/bin/sh"),
+        ];
+        for (n, b) in bodies.into_iter().enumerate() {
+            hub.record(&event("x", b), &[], n as u64 * 1_000_000_000);
+        }
+        let st = hub.stats();
+        let e = &st.events;
+        assert_eq!(
+            (e.exec, e.other, e.cred, e.ptrace, e.module, e.memfd),
+            (1, 4, 0, 1, 1, 2)
+        );
+        let sum = |k: usize| st.history.iter().map(|b| b[k]).sum::<u32>();
+        assert_eq!(
+            [sum(0), sum(4), sum(5), sum(6), sum(7), sum(8)],
+            [1, 4, 0, 1, 1, 2]
+        );
+        // Older entries keep their four original positions.
+        assert!(st.history.iter().all(|b| b.len() == 9));
     }
 }

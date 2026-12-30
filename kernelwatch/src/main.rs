@@ -154,7 +154,8 @@ enum Command {
 
 #[derive(Args)]
 struct TuiArgs {
-    /// Dashboard address of a running agent.
+    /// Dashboard of a running agent: host:port, http://host[:port] or
+    /// https://host[:port]. HTTPS certificates are checked against the system roots.
     #[arg(long, default_value = api::DEFAULT_ADDR, conflicts_with = "replay")]
     connect: String,
     /// Inspect a replay file instead of connecting to an agent.
@@ -203,7 +204,7 @@ async fn run_tui(args: TuiArgs) -> Result<()> {
             )?;
             None
         }
-        None => Some(tui::normalize_addr(&args.connect)),
+        None => Some(tui::parse_target(&args.connect)?),
     };
     if let Some((w, h)) = args.snapshot {
         if let Some(addr) = &addr {

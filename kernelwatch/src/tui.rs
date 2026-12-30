@@ -12,9 +12,13 @@ use crate::{
 };
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
-use http_body_util::{BodyExt, Empty};
+use http::Uri;
+use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
-use hyper_util::rt::TokioIo;
+use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
+use hyper_util::{
+    client::legacy::Client, client::legacy::connect::HttpConnector, rt::TokioExecutor,
+};
 use ratatui::{
     Frame, Terminal,
     backend::TestBackend,
@@ -591,26 +595,123 @@ pub fn snapshot(app: &App, w: u16, h: u16) -> String {
     out
 }
 
-async fn get(addr: &str, path: &str) -> Result<Incoming> {
-    let stream = tokio::net::TcpStream::connect(addr)
+type HttpClient = Client<HttpsConnector<HttpConnector>, Full<Bytes>>;
+
+/// A dashboard endpoint: plain `host:port`, `http://host[:port]` or
+/// `https://host[:port]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    https: bool,
+    /// `host:port`, with the default port filled in.
+    authority: String,
+}
+
+impl std::fmt::Display for Target {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}://{}",
+            if self.https { "https" } else { "http" },
+            self.authority
+        )
+    }
+}
+
+/// Parses `--connect`. Plain addresses and `http://` use HTTP; `https://`
+/// uses TLS with certificates checked against the system roots. There is no
+/// option to skip that check.
+///
+/// # Errors
+///
+/// Fails for other schemes, a missing host, or a path, query or credentials.
+pub fn parse_target(s: &str) -> Result<Target> {
+    let s = s.trim();
+    let s = if s.ends_with("://") {
+        s
+    } else {
+        s.trim_end_matches('/')
+    };
+    let (https, rest) = if let Some(r) = s.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix("http://") {
+        (false, r)
+    } else {
+        ensure!(
+            !s.contains("://"),
+            "unsupported scheme in {s:?}; use host:port, http://host[:port] or https://host[:port]"
+        );
+        (false, s)
+    };
+    ensure!(
+        !rest.is_empty() && !rest.contains(['/', '?', '#', '@']),
+        "--connect expects host:port or http(s)://host[:port], got {s:?}"
+    );
+    let uri: Uri = format!("http://{rest}")
+        .parse()
+        .map_err(|_| anyhow::anyhow!("invalid dashboard address {s:?}"))?;
+    let host = uri.host().filter(|h| !h.is_empty());
+    ensure!(host.is_some(), "invalid dashboard address {s:?}");
+    // `Uri::port_u16` is None both for a missing port and an invalid one.
+    let has_port = match rest.rfind(']') {
+        Some(i) => rest[i..].contains(':'),
+        None => rest.contains(':'),
+    };
+    ensure!(
+        !has_port || uri.port_u16().is_some(),
+        "invalid port in dashboard address {s:?}"
+    );
+    let port = uri.port_u16().unwrap_or(if https { 443 } else { 80 });
+    // Keep IPv6 brackets.
+    let host = host.unwrap_or_default();
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    Ok(Target {
+        https,
+        authority: format!("{host}:{port}"),
+    })
+}
+
+fn client() -> Result<HttpClient> {
+    // Same provider as the webhook client; avoids a second crypto backend.
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let conn = HttpsConnectorBuilder::new()
+        .with_provider_and_native_roots(provider)
+        .map_err(|e| anyhow::anyhow!("load TLS roots: {e}"))?
+        .https_or_http()
+        .enable_http1()
+        .build();
+    Ok(Client::builder(TokioExecutor::new()).build(conn))
+}
+
+async fn get(target: &Target, path: &str) -> Result<Incoming> {
+    static CLIENT: std::sync::OnceLock<std::result::Result<HttpClient, String>> =
+        std::sync::OnceLock::new();
+    let client = CLIENT
+        .get_or_init(|| client().map_err(|e| format!("{e:#}")))
+        .as_ref()
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let uri: Uri = format!("{target}{path}").parse()?;
+    let req = http::Request::get(uri)
+        .header("host", target.authority.as_str())
+        .body(Full::<Bytes>::default())?;
+    let resp = client
+        .request(req)
         .await
-        .with_context(|| format!("connect to {addr}"))?;
-    let (mut tx, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await?;
-    tokio::spawn(conn);
-    let req = http::Request::get(path)
-        .header("host", addr)
-        .body(Empty::<Bytes>::new())?;
-    let resp = tx.send_request(req).await?;
+        .with_context(|| format!("connect to {target}"))?;
     ensure!(resp.status().is_success(), "{path}: {}", resp.status());
     Ok(resp.into_body())
 }
 
-async fn get_json<T: DeserializeOwned>(addr: &str, path: &str) -> Result<T> {
+async fn get_json<T: DeserializeOwned>(addr: &Target, path: &str) -> Result<T> {
     let b = get(addr, path).await?.collect().await?.to_bytes();
     serde_json::from_slice(&b).with_context(|| format!("decode {path}"))
 }
 
-async fn fetch(addr: &str) -> Result<Vec<Msg>> {
+async fn fetch(addr: &Target) -> Result<Vec<Msg>> {
     Ok(snapshot_msgs(
         get_json(addr, "/api/events").await?,
         get_json(addr, "/api/alerts").await?,
@@ -639,7 +740,7 @@ fn parse_frames(buf: &mut Vec<u8>) -> Vec<(String, String)> {
     out
 }
 
-async fn follow(addr: &str, tx: &mpsc::Sender<Msg>) -> Result<()> {
+async fn follow(addr: &Target, tx: &mpsc::Sender<Msg>) -> Result<()> {
     // Subscribe before fetching so nothing falls in the gap; seq drops overlap.
     let mut body = get(addr, "/api/stream").await?;
     for m in fetch(addr).await? {
@@ -668,13 +769,7 @@ async fn follow(addr: &str, tx: &mpsc::Sender<Msg>) -> Result<()> {
     bail!("stream closed")
 }
 
-pub fn normalize_addr(s: &str) -> String {
-    s.trim_start_matches("http://")
-        .trim_end_matches('/')
-        .to_owned()
-}
-
-pub async fn fetch_into(app: &mut App, addr: &str) -> Result<()> {
+pub async fn fetch_into(app: &mut App, addr: &Target) -> Result<()> {
     for m in fetch(addr).await? {
         app.apply(m);
     }
@@ -682,7 +777,7 @@ pub async fn fetch_into(app: &mut App, addr: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn run(mut app: App, addr: Option<String>) -> Result<()> {
+pub async fn run(mut app: App, addr: Option<Target>) -> Result<()> {
     let (tx, mut rx) = mpsc::channel(1024);
     if let Some(addr) = addr {
         tokio::spawn(async move {
@@ -835,7 +930,7 @@ mod tests {
         let addr = l.local_addr().unwrap().to_string();
         tokio::spawn(crate::api::serve(l, hub.clone()));
         let (tx, mut rx) = mpsc::channel(64);
-        tokio::spawn(async move { follow(&addr, &tx).await });
+        tokio::spawn(async move { follow(&parse_target(&addr).unwrap(), &tx).await });
         let mut a = App::default();
         while !a.status.starts_with("connected") {
             a.apply(rx.recv().await.unwrap());
@@ -844,6 +939,33 @@ mod tests {
         hub.record(&crate::rules::tests::exec("/bin/ls"), &[], 9_000_000_000);
         while a.events.len() < 5 {
             a.apply(rx.recv().await.unwrap());
+        }
+    }
+
+    #[test]
+    fn parses_connect_targets() {
+        let t = |s: &str| parse_target(s).unwrap().to_string();
+        assert_eq!(t("127.0.0.1:9091"), "http://127.0.0.1:9091");
+        assert_eq!(t("http://localhost:9091/"), "http://localhost:9091");
+        assert_eq!(
+            t("https://dash.example.com"),
+            "https://dash.example.com:443"
+        );
+        assert_eq!(
+            t("https://dash.example.com:8443"),
+            "https://dash.example.com:8443"
+        );
+        assert_eq!(t("http://dash.example.com"), "http://dash.example.com:80");
+        assert_eq!(t("[::1]:9091"), "http://[::1]:9091");
+        assert_eq!(t("https://[::1]:9443"), "https://[::1]:9443");
+        for bad in [
+            "ftp://host:1",
+            "https://",
+            "host:port",
+            "https://host/path",
+            "https://u@host",
+        ] {
+            assert!(parse_target(bad).is_err(), "{bad} accepted");
         }
     }
 }

@@ -15,7 +15,8 @@ const actTag = (a) => (Object.hasOwn(ACT, a.action) ? el('span', 'act ' + (a.blo
 const sevCls = (s) => (rank(s) < 0 ? '' : 'sev-' + s);
 const TYPES = ['', 'exec', 'open', 'connect', 'other'];
 const group = (t) => (TYPES.includes(t) ? t : 'other');
-const COLORS = ['#e8b04b', '#9cc2ae', '#d9a58c', '#ff6b5e'];
+const COLORS = ['#e8b04b', '#9cc2ae', '#d9a58c', '#ff6b5e', '#9fb6c4'];
+const SUBS = ['cred', 'ptrace', 'module', 'memfd'];
 const still = matchMedia('(prefers-reduced-motion: reduce)').matches;
 
 const S = { events: [], alerts: [], stats: null, seq: 0, paused: false, held: [], minSev: 0, f: { type: '', ns: '', pod: '', rule: '', text: '' }, up: false, fresh: 0 };
@@ -96,14 +97,16 @@ function spark(c, data, color, bars) {
 let rulesSig = '';
 function renderStats() {
   const s = S.stats; if (!s) return;
-  const totals = [s.events.exec, s.events.open, s.events.connect, s.alerts];
+  const totals = [s.events.exec, s.events.open, s.events.connect, s.alerts, s.events.other ?? 0];
   chans.forEach((c, i) => {
-    const data = s.history.map((b) => b[i]);
+    // Older agents send four values per second; the fifth is the "other" total.
+    const data = s.history.map((b) => b[i] ?? 0);
     c.querySelector('output').textContent = totals[i].toLocaleString();
     const sum = data.reduce((a, b) => a + b, 0);
     c.querySelector('.rate').textContent = i === 3 ? sum + ' / 60s' : (sum / data.length).toFixed(1) + '/s';
     spark(c.querySelector('canvas'), data, COLORS[i], i === 3);
   });
+  renderSubs(s);
   $('s-pods').textContent = s.pods_tracked; $('s-rules').textContent = s.rules_loaded;
   $('s-dropped').textContent = s.dropped; $('s-dropped').classList.toggle('bad', s.dropped > 0);
   $('s-sampled').textContent = s.sampled_out;
@@ -112,6 +115,45 @@ function renderStats() {
   const sig = JSON.stringify(s.rules);
   if (sig !== rulesSig) { rulesSig = sig; renderRules(); fillOptions(); }
 }
+// Breakdown of the "other" channel. Hovering or focusing a type overlays its
+// own 60-second trace on the channel; clicking filters the stream to it.
+const subs = [...document.querySelectorAll('[data-sub]')];
+let subFocus = '';
+function renderSubs(s) {
+  for (const b of subs) {
+    const t = b.dataset.sub;
+    b.querySelector('.n').textContent = (s.events[t] ?? 0).toLocaleString();
+    b.setAttribute('aria-pressed', String(S.f.type === t));
+  }
+  const ch = chans[4]; if (!ch) return;
+  if (subFocus) {
+    const i = 5 + SUBS.indexOf(subFocus);
+    spark(ch.querySelector('canvas'), s.history.map((b) => b[i] ?? 0), COLORS[4], false);
+    ch.querySelector('.rate').textContent = subFocus + ' ' + s.history.reduce((a, b) => a + (b[i] ?? 0), 0) + ' / 60s';
+  }
+}
+for (const b of subs) {
+  const t = b.dataset.sub;
+  const focus = (on) => { subFocus = on ? t : ''; if (S.stats) renderStats(); };
+  b.addEventListener('pointerenter', () => focus(true));
+  b.addEventListener('pointerleave', () => focus(false));
+  b.addEventListener('focus', () => focus(true));
+  b.addEventListener('blur', () => focus(false));
+  b.addEventListener('click', () => {
+    S.f.type = S.f.type === t ? '' : t;
+    applyFilters();
+    document.getElementById('stream').scrollIntoView({ behavior: still ? 'auto' : 'smooth', block: 'start' });
+  });
+}
+chans.forEach((c, i) => {
+  if (i === 3) return;
+  c.tabIndex = 0;
+  c.setAttribute('role', 'button');
+  const pick = () => { const t = ['exec', 'open', 'connect', '', 'other'][i]; S.f.type = S.f.type === t ? '' : t; applyFilters(); };
+  c.addEventListener('click', (e) => { if (!e.target.closest('[data-sub]')) pick(); });
+  c.addEventListener('keydown', (e) => { if ((e.key === 'Enter' || e.key === ' ') && e.target === c) { e.preventDefault(); pick(); } });
+});
+
 function renderLink() {
   const l = $('link'), m = S.up ? (S.stats?.mode === 'replay' ? 'replay' : 'live') : 'down';
   l.dataset.state = m; l.textContent = S.up ? m : 'offline';
@@ -166,7 +208,7 @@ function fillOptions() {
 }
 function match(it) {
   const e = it.event, f = S.f;
-  return (!f.type || group(e.type) === f.type) && (!f.ns || nsOf(e) === f.ns) && (!f.pod || keyOf(e) === f.pod)
+  return (!f.type || group(e.type) === f.type || e.type === f.type) && (!f.ns || nsOf(e) === f.ns) && (!f.pod || keyOf(e) === f.pod)
     && (!f.rule || (f.rule === '*' ? it.rules.length > 0 : it.rules.includes(f.rule)))
     && (!f.text || (e.process.comm + ' ' + target(e) + ' ' + (e.filename || '') + ' ' + keyOf(e) + ' ' + e.process.pid).toLowerCase().includes(f.text));
 }
@@ -191,7 +233,9 @@ function scopeSub() {
   $('scope-sub').textContent = S.f.pod ? 'isolated: ' + S.f.pod + '  (x to clear)' : topo.nodes.size ? `${topo.nodes.size} workloads · ${topo.ends.size} destinations` : 'waiting for events';
 }
 function applyFilters() {
-  press('types', 'type', S.f.type); fillOptions(); topo.setFocus(S.f.pod); scopeSub(); renderAlerts(); renderEvents();
+  press('types', 'type', SUBS.includes(S.f.type) ? 'other' : S.f.type);
+  for (const b of subs) b.setAttribute('aria-pressed', String(S.f.type === b.dataset.sub));
+  chans.forEach((c, i) => c.classList.toggle('sel', !!S.f.type && S.f.type === ['exec', 'open', 'connect', '', 'other'][i])); fillOptions(); topo.setFocus(S.f.pod); scopeSub(); renderAlerts(); renderEvents();
 }
 function clearFilters() { S.f = { type: '', ns: '', pod: '', rule: '', text: '' }; $('f-text').value = ''; applyFilters(); }
 $('types').addEventListener('click', (e) => { if (e.target.dataset.type != null) { S.f.type = e.target.dataset.type; applyFilters(); } });

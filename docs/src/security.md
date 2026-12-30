@@ -32,7 +32,7 @@ The dashboard's protections are described under [Access and safety](dashboard.md
 - `cred` events cover the listed syscalls and exec. Changes made by `setfsuid`, `prctl` or a kernel exploit are not seen. libc applies `setuid` to every thread, which produces one event per thread.
 - If a `ptrace` target inside a nested PID namespace cannot be found, `target_pid` stays in the caller's numbering and `target_comm` is absent.
 - `fileless-exec` looks at the binary the kernel loaded. A script stored in a memfd is not flagged, because that binary is the interpreter. `execveat` with `AT_EMPTY_PATH` on an ordinary file is allowed.
-- `chmod-setuid` only recognises the `chmod` command.
+- `chmod-setuid` only recognises the `chmod` command. `setuid-bit-set` watches the chmod-family syscalls themselves, but only reports calls that succeed.
 - If the agent runs in a nested PID namespace, processes outside that namespace are ignored.
 
 ## Supply chain
