@@ -4,6 +4,10 @@ All notable changes to kernelwatch are recorded here. The format follows [Keep a
 
 ## [Unreleased]
 
+### Added
+
+- The dashboard shows a channel for cred, ptrace, module and memfd events, with per-type counts and history (#9).
+
 ## [0.2.0] - 2026-12-30
 
 ### Added
